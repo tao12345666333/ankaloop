@@ -49,6 +49,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+acp = [
+  "agent-client-protocol>=1.0.0,<2",
+]
 anthropic = []
 telegram = [
   # PTB 22.2+ caps httpx at <0.29. Keep that floor so a resolver cannot
@@ -72,6 +75,7 @@ dev = [
   "types-PyYAML>=6.0.0",
   "telegramify-markdown>=1.0.0,<2",
   "opentelemetry-sdk>=1.39.0",
+  "agent-client-protocol>=1.0.0,<2",
 ]
 
 [project.scripts]
