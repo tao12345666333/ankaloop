@@ -423,6 +423,50 @@ def test_context_dev_scrape_uses_shared_main_content_option(monkeypatch):
     assert response["data"]["metadata"]["title"] == "Example Domain"
 
 
+def test_context_dev_scrape_sends_explicit_main_content_flag(monkeypatch):
+    """onlyMainContent=False must be sent, not dropped in favour of a server default."""
+    from ankaloop import tools
+
+    _context_dev_env(monkeypatch)
+    body = {
+        "url": "https://example.com",
+        "markdown": {"requested": True, "success": True, "data": "# Example\n\nBody.", "code": "SUCCESS"},
+        "metadata": {"title": "Example Domain"},
+    }
+    with patch("ankaloop.tools.httpx.post", return_value=_FakeContextDevResponse(200, body)) as post:
+        tools._context_dev_scrape({"url": "https://example.com", "onlyMainContent": False})
+
+    sent = post.call_args.kwargs["json"]
+    assert sent["sharedParams"] == {"mainContentOnly": False}
+    assert "mainContentOnly" not in sent
+
+
+def test_web_search_tool_pinned_exa_with_domain_filter_uses_firecrawl(monkeypatch):
+    """Exa cannot filter domains, so a pinned exa search hands off to Firecrawl."""
+    from ankaloop import tools
+
+    tool = WebSearchTool()
+    _context_dev_env(monkeypatch)
+    firecrawl_response = {
+        "data": {"web": [{"title": "Python Docs", "url": "https://docs.python.org", "description": "Python"}]}
+    }
+
+    with (
+        patch("ankaloop.tools._call_exa_tool") as exa_call,
+        patch("ankaloop.tools._firecrawl_search", return_value=firecrawl_response) as firecrawl_call,
+        patch("ankaloop.tools._context_dev_search") as context_dev_call,
+    ):
+        result = tool.execute(query="python", backend="exa", include_domains=["docs.python.org"])
+
+    assert result.success
+    assert result.metadata["backend"] == "firecrawl"
+    assert "Python Docs" in result.content
+    exa_call.assert_not_called()
+    context_dev_call.assert_not_called()
+    # The domain filter has to reach Firecrawl, or the handoff loses the constraint.
+    assert firecrawl_call.call_args.args[0]["includeDomains"] == ["docs.python.org"]
+
+
 def test_web_search_tool_falls_back_to_context_dev(monkeypatch):
     tool = WebSearchTool()
     _context_dev_env(monkeypatch)
@@ -440,10 +484,47 @@ def test_web_search_tool_falls_back_to_context_dev(monkeypatch):
     assert result.success
     assert "Context Docs" in result.content
     assert "https://docs.context.dev" in result.content
-    assert "Fallback note: primary web search provider failed" in result.content
-    assert "Fallback note: fallback web search provider failed" in result.content
+    assert "Fallback note: exa web search provider failed: exa unavailable" in result.content
+    assert "Fallback note: firecrawl web search provider failed: firecrawl unavailable" in result.content
     assert result.metadata["backend"] == "context.dev"
     context_dev_call.assert_called_once()
+
+
+def test_web_search_tool_notes_missing_content_when_keyless(monkeypatch):
+    """fetch_content=True without a key must say the content was skipped."""
+    tool = WebSearchTool()
+    _context_dev_env(monkeypatch)
+    context_dev_response = {
+        "data": {"web": [{"title": "Context Docs", "url": "https://docs.context.dev", "description": "Search API"}]}
+    }
+
+    with (
+        patch("ankaloop.tools._call_exa_tool", side_effect=Exception("exa unavailable")),
+        patch("ankaloop.tools._firecrawl_search", side_effect=Exception("firecrawl unavailable")),
+        patch("ankaloop.tools._context_dev_search", return_value=context_dev_response),
+    ):
+        result = tool.execute(query="context dev", backend="auto", fetch_content=True)
+
+    assert result.success
+    assert "CONTEXT_DEV_API_KEY" in result.content
+
+
+def test_web_search_tool_omits_the_keyless_note_when_a_key_is_set(monkeypatch):
+    tool = WebSearchTool()
+    _context_dev_env(monkeypatch, key="ctx-test-key")
+    context_dev_response = {
+        "data": {"web": [{"title": "Context Docs", "url": "https://docs.context.dev", "description": "Search API"}]}
+    }
+
+    with (
+        patch("ankaloop.tools._call_exa_tool", side_effect=Exception("exa unavailable")),
+        patch("ankaloop.tools._firecrawl_search", side_effect=Exception("firecrawl unavailable")),
+        patch("ankaloop.tools._context_dev_search", return_value=context_dev_response),
+    ):
+        result = tool.execute(query="context dev", backend="auto", fetch_content=True)
+
+    assert result.success
+    assert "CONTEXT_DEV_API_KEY" not in result.content
 
 
 def test_web_search_tool_context_dev_backend_does_not_silently_fall_through(monkeypatch):

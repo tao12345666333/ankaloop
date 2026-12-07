@@ -14,14 +14,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   option. `auto` now tries Exa, then Firecrawl, then Context.dev, and only reports failure when
   all three fail instead of stopping at the second; `backend="context.dev"` pins it. Keyless
   search returns titles, URLs, and descriptions (its per-result Markdown needs an account), so
-  `fetch_content=True` asks for Markdown only when `CONTEXT_DEV_API_KEY` is set, and a keyless
-  scrape requests `sharedParams.mainContentOnly` because the top-level `mainContentOnly` alias
-  is refused with `KEYLESS_OPTION_REQUIRES_KEY`. A refused request raises the provider's own
+  `fetch_content=True` asks for Markdown only when `CONTEXT_DEV_API_KEY` is set, and a scrape
+  always sends `sharedParams.mainContentOnly` (the top-level `mainContentOnly` alias is not a
+  field at all: keyed requests reject it with `400 INPUT_VALIDATION_ERROR`, keyless with
+  `401 KEYLESS_OPTION_REQUIRES_KEY`), so `only_main_content=False` is an explicit instruction
+  instead of dependence on a server default. A refused request raises the provider's own
   message rather than a bare HTTP status, and an empty `markdown.data` behind
   `success: false` (for example a 404) is treated as an error so it cannot look like an empty
-  page. The endpoint is overridable with `ANKA_CONTEXT_DEV_API_URL` / `CONTEXT_DEV_API_URL`.
+  page. A keyless `fetch_content=True` search now says the content was skipped rather than
+  returning results that silently lack it. The endpoint is overridable with
+  `ANKA_CONTEXT_DEV_API_URL` / `CONTEXT_DEV_API_URL`.
   Search-result and fetched-page rendering moved into `_render_search_results` /
   `_render_fetched_page` so all three providers share one format.
+
+### Fixed
+
+- **A pinned `backend="exa"` search with a domain filter no longer answers from the wrong
+  provider**: Exa has no domain filtering, so that combination was documented to fall through to
+  Firecrawl and always did, because the Firecrawl branch ran unconditionally. Gating it on
+  `backend in {"auto", "firecrawl"}` quietly dropped that handoff and served the request from
+  Context.dev instead, so a caller who explicitly asked for Exa got a third provider with no
+  warning. The branch now also runs when `backend == "exa"` and a domain filter is set.
+- **Fallback notes name the provider that failed, with the reason**: they read
+  `primary web search provider failed` / `fallback web search provider failed`, which stopped
+  meaning anything once a third provider existed — the second note no longer identified Firecrawl
+  as opposed to Context.dev, and Firecrawl's exception was discarded while Context.dev's was kept.
+  Both tools now record `<provider> web <search|fetch> provider failed: <exception>` and carry the
+  same detail on a pinned-provider failure, which is also returned as the tool error.
 
 ## [0.18.8] — 2026-11-09
 

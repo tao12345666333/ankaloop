@@ -258,7 +258,7 @@ Firecrawl, then Context.dev, and fall through to the next provider when one fail
 |----------|---------|-------|
 | Exa | ✅ | MCP at `mcp.exa.ai`; skipped when domain filters are set |
 | Firecrawl | ✅ | MCP at `mcp.firecrawl.dev`; `FIRECRAWL_API_KEY` switches to the REST API |
-| Context.dev | ✅ | REST at `api.context.dev`; keyless search returns titles, URLs, and descriptions, and keyless scrape returns page Markdown |
+| Context.dev | ✅ | REST at `api.context.dev`; keyless search returns titles, URLs, and descriptions, and keyless scrape returns page Markdown. Per-result search Markdown needs a key |
 
 Pass `backend` (`auto`, `exa`, `firecrawl`, `context.dev`) to `web_search` or `web_fetch` to
 pick one provider. API keys raise provider limits and unlock the options keyless requests

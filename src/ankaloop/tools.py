@@ -462,10 +462,11 @@ def _context_dev_scrape(payload: dict[str, Any]) -> dict[str, Any]:
     """Scrape through Context.dev and return a Firecrawl-shaped response."""
     url = payload.get("url", "")
     request: dict[str, Any] = {"url": url, "formats": {"markdown": True}}
-    if payload.get("onlyMainContent", True):
-        # Keyless requests accept mainContentOnly as a shared scrape option only;
-        # the top-level alias is rejected with KEYLESS_OPTION_REQUIRES_KEY.
-        request["sharedParams"] = {"mainContentOnly": True}
+    # mainContentOnly is only valid inside sharedParams: the top-level alias is
+    # not a field at all (keyed: 400 INPUT_VALIDATION_ERROR, keyless: 401
+    # KEYLESS_OPTION_REQUIRES_KEY). Send it unconditionally so `false` is an
+    # explicit instruction instead of relying on the server default.
+    request["sharedParams"] = {"mainContentOnly": bool(payload.get("onlyMainContent", True))}
 
     response = _call_context_dev("/web/scrape", request)
     markdown = response.get("markdown") or {}
@@ -614,10 +615,10 @@ class WebSearchTool(BaseTool):
                     content=_render_mcp_text_response(f"Web search results for: {query}", exa_response),
                     metadata={"backend": "exa", "response": exa_response},
                 )
-            except Exception:
+            except Exception as exc:
+                errors.append(f"exa web search provider failed: {exc}")
                 if backend == "exa":
-                    return ToolResult(success=False, content="", error="web search provider failed")
-                errors.append("primary web search provider failed")
+                    return ToolResult(success=False, content="", error="; ".join(errors))
 
         payload: dict[str, Any] = {
             "query": query,
@@ -633,7 +634,9 @@ class WebSearchTool(BaseTool):
                 "onlyMainContent": True,
             }
 
-        if backend in {"auto", "firecrawl"}:
+        # Exa has no domain filtering, so a pinned `exa` search with a filter
+        # delegates to Firecrawl, exactly as it did before Context.dev existed.
+        if backend in {"auto", "firecrawl"} or (backend == "exa" and domain_filtered):
             try:
                 response = _firecrawl_search(payload)
                 return ToolResult(
@@ -641,17 +644,24 @@ class WebSearchTool(BaseTool):
                     content=_render_search_results(query, response, errors),
                     metadata={"backend": "firecrawl", "response": response},
                 )
-            except Exception:
-                if backend == "firecrawl":
-                    errors.append("firecrawl web search provider failed")
+            except Exception as exc:
+                errors.append(f"firecrawl web search provider failed: {exc}")
+                if backend != "auto":
                     return ToolResult(success=False, content="", error="; ".join(errors))
-                errors.append("fallback web search provider failed")
 
         try:
             response = _context_dev_search(payload)
+            content = _render_search_results(query, response, errors)
+            if fetch_content and _context_dev_api_key() is None:
+                # Keyless search returns descriptions only, so say so instead of
+                # returning results that silently lack the requested content.
+                content += (
+                    "\n\nNote: Context.dev returns page content only with CONTEXT_DEV_API_KEY; "
+                    "these results carry descriptions without it."
+                )
             return ToolResult(
                 success=True,
-                content=_render_search_results(query, response, errors),
+                content=content,
                 metadata={"backend": "context.dev", "response": response},
             )
         except Exception as exc:
@@ -737,6 +747,7 @@ class WebFetchTool(BaseTool):
         errors: list[str] = []
 
         if backend in {"auto", "exa"}:
+            last_exa_error: Exception | None = None
             for exa_args in ({"urls": [url]}, {"url": url}):
                 try:
                     exa_response = _call_exa_tool("web_fetch_exa", exa_args)
@@ -746,11 +757,11 @@ class WebFetchTool(BaseTool):
                         content=_truncate_text(text, max_chars),
                         metadata={"backend": "exa", "response": exa_response},
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    last_exa_error = exc
+            errors.append(f"exa web fetch provider failed: {last_exa_error}")
             if backend == "exa":
-                return ToolResult(success=False, content="", error="web fetch provider failed")
-            errors.append("primary web fetch provider failed")
+                return ToolResult(success=False, content="", error="; ".join(errors))
 
         payload = {
             "url": url,
@@ -766,11 +777,10 @@ class WebFetchTool(BaseTool):
                     content=_render_fetched_page(url, response, max_chars, errors),
                     metadata={"backend": "firecrawl", "response": response},
                 )
-            except Exception:
+            except Exception as exc:
+                errors.append(f"firecrawl web fetch provider failed: {exc}")
                 if backend == "firecrawl":
-                    errors.append("firecrawl web fetch provider failed")
                     return ToolResult(success=False, content="", error="; ".join(errors))
-                errors.append("fallback web fetch provider failed")
 
         try:
             response = _context_dev_scrape(payload)
