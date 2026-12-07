@@ -376,6 +376,113 @@ def _firecrawl_scrape(payload: dict[str, Any]) -> dict[str, Any]:
     return _call_firecrawl("/v2/scrape", payload)
 
 
+_DEFAULT_CONTEXT_DEV_API_URL = "https://api.context.dev/v1"
+
+
+def _context_dev_api_base() -> str:
+    return (
+        os.environ.get("ANKA_CONTEXT_DEV_API_URL")
+        or os.environ.get("CONTEXT_DEV_API_URL")
+        or _DEFAULT_CONTEXT_DEV_API_URL
+    ).rstrip("/")
+
+
+def _context_dev_api_key() -> str | None:
+    return os.environ.get("ANKA_CONTEXT_DEV_API_KEY") or os.environ.get("CONTEXT_DEV_API_KEY")
+
+
+def _context_dev_headers() -> dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    token = _context_dev_api_key()
+    if token:
+        bearer = token if token.lower().startswith("bearer ") else f"Bearer {token}"
+        headers["Authorization"] = bearer
+    return headers
+
+
+def _call_context_dev(path: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """POST to the Context.dev REST API and return the decoded JSON body.
+
+    Context.dev serves keyless search and scrape, but refuses options that need
+    an account with a 401 and an explanatory ``message``. Those refusals carry
+    the useful detail, so lift the message into the tool error instead of
+    surfacing a bare HTTP status.
+    """
+    url = f"{_context_dev_api_base()}{path}"
+    response = httpx.post(url, json=payload, headers=_context_dev_headers(), timeout=60.0)
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if response.status_code >= 400:
+        message = str((body or {}).get("message") or "").strip()
+        detail = message or f"HTTP {response.status_code}"
+        raise ToolExecutionError(f"context.dev request failed: {detail}")
+    if not isinstance(body, dict):
+        raise ToolExecutionError("context.dev returned a non-object response")
+    return cast(dict[str, Any], body)
+
+
+def _context_dev_search(payload: dict[str, Any]) -> dict[str, Any]:
+    """Search through Context.dev and return a Firecrawl-shaped response.
+
+    Context.dev answers with ``results`` items holding ``url``/``title``/
+    ``description``, so they are mapped onto the ``{"data": {"web": [...]}}``
+    shape the web tools already render. Keyless requests reject per-result
+    Markdown, so page content is only requested when an API key is configured.
+    """
+    request: dict[str, Any] = {
+        "query": payload.get("query", ""),
+        "numResults": payload.get("limit", 5),
+    }
+    if "includeDomains" in payload:
+        request["includeDomains"] = payload["includeDomains"]
+    if "excludeDomains" in payload:
+        request["excludeDomains"] = payload["excludeDomains"]
+    if payload.get("scrapeOptions") and _context_dev_api_key() is not None:
+        request["markdownOptions"] = {"enabled": True}
+
+    response = _call_context_dev("/web/search", request)
+
+    web: list[dict[str, Any]] = []
+    for item in response.get("results", []) or []:
+        entry: dict[str, Any] = {
+            "title": item.get("title") or "Untitled",
+            "url": item.get("url") or "",
+            "description": item.get("description") or "",
+        }
+        markdown = str((item.get("markdown") or {}).get("markdown") or "").strip()
+        if markdown:
+            entry["markdown"] = markdown
+        web.append(entry)
+    return {"data": {"web": web}, "request_id": response.get("request_id")}
+
+
+def _context_dev_scrape(payload: dict[str, Any]) -> dict[str, Any]:
+    """Scrape through Context.dev and return a Firecrawl-shaped response."""
+    url = payload.get("url", "")
+    request: dict[str, Any] = {"url": url, "formats": {"markdown": True}}
+    if payload.get("onlyMainContent", True):
+        # Keyless requests accept mainContentOnly as a shared scrape option only;
+        # the top-level alias is rejected with KEYLESS_OPTION_REQUIRES_KEY.
+        request["sharedParams"] = {"mainContentOnly": True}
+
+    response = _call_context_dev("/web/scrape", request)
+    markdown = response.get("markdown") or {}
+    if markdown.get("requested") and not markdown.get("success"):
+        reason = markdown.get("message") or markdown.get("error_code") or "unknown error"
+        raise ToolExecutionError(f"context.dev could not scrape {url}: {reason}")
+
+    metadata = response.get("metadata") or {}
+    return {
+        "data": {
+            "markdown": markdown.get("data") or "",
+            "metadata": {"title": metadata.get("title") or ""},
+        },
+        "request_id": response.get("request_id"),
+    }
+
+
 def _get_exa_server_config():
     from .config import Server, load_config
 
@@ -407,6 +514,55 @@ def _render_mcp_text_response(prefix: str, response: dict[str, Any]) -> str:
     if len(parts) == 1:
         parts.append(str(response))
     return "\n\n".join(parts)
+
+
+def _render_search_results(query: str, response: dict[str, Any], errors: list[str]) -> str:
+    """Render a Firecrawl-shaped search response as tool content."""
+    items = response.get("data", {}).get("web", []) or []
+
+    lines = [f"Web search results for: {query}"]
+    for idx, item in enumerate(items, start=1):
+        title = str(item.get("title") or item.get("metadata", {}).get("title") or "Untitled")
+        url = str(item.get("url") or item.get("metadata", {}).get("url") or "")
+        description = str(item.get("description") or item.get("snippet") or "").strip()
+        markdown = str(item.get("markdown") or "").strip()
+
+        lines.append(f"{idx}. {title}")
+        if url:
+            lines.append(f"   URL: {url}")
+        if description:
+            lines.append(f"   Summary: {description}")
+        if markdown:
+            excerpt = _truncate_text(markdown, 2200)
+            lines.append("   Content:")
+            lines.append("   " + excerpt.replace("\n", "\n   "))
+
+    if not items:
+        lines.append("No results returned.")
+    if errors:
+        lines.append("")
+        lines.extend(f"Fallback note: {error}" for error in errors)
+
+    return "\n".join(lines)
+
+
+def _render_fetched_page(url: str, response: dict[str, Any], max_chars: int, errors: list[str]) -> str:
+    """Render a Firecrawl-shaped scrape response as tool content."""
+    data = response.get("data", {}) or {}
+    title = str(data.get("metadata", {}).get("title") or "Untitled")
+    markdown = str(data.get("markdown") or "").strip()
+
+    lines = [
+        f"Fetched page: {url}",
+        f"Title: {title}",
+        "",
+        _truncate_text(markdown, max_chars),
+    ]
+    if errors:
+        lines.append("")
+        lines.extend(f"Fallback note: {error}" for error in errors)
+
+    return "\n".join(lines).strip()
 
 
 class WebSearchTool(BaseTool):
@@ -463,53 +619,43 @@ class WebSearchTool(BaseTool):
                     return ToolResult(success=False, content="", error="web search provider failed")
                 errors.append("primary web search provider failed")
 
-        try:
-            payload: dict[str, Any] = {
-                "query": query,
-                "limit": limit,
+        payload: dict[str, Any] = {
+            "query": query,
+            "limit": limit,
+        }
+        if include_domains:
+            payload["includeDomains"] = include_domains
+        if exclude_domains:
+            payload["excludeDomains"] = exclude_domains
+        if fetch_content:
+            payload["scrapeOptions"] = {
+                "formats": ["markdown"],
+                "onlyMainContent": True,
             }
-            if include_domains:
-                payload["includeDomains"] = include_domains
-            if exclude_domains:
-                payload["excludeDomains"] = exclude_domains
-            if fetch_content:
-                payload["scrapeOptions"] = {
-                    "formats": ["markdown"],
-                    "onlyMainContent": True,
-                }
-            response = _firecrawl_search(payload)
-            items = response.get("data", {}).get("web", []) or []
 
-            lines = [f"Web search results for: {query}"]
-            for idx, item in enumerate(items, start=1):
-                title = str(item.get("title") or item.get("metadata", {}).get("title") or "Untitled")
-                url = str(item.get("url") or item.get("metadata", {}).get("url") or "")
-                description = str(item.get("description") or item.get("snippet") or "").strip()
-                markdown = str(item.get("markdown") or "").strip()
+        if backend in {"auto", "firecrawl"}:
+            try:
+                response = _firecrawl_search(payload)
+                return ToolResult(
+                    success=True,
+                    content=_render_search_results(query, response, errors),
+                    metadata={"backend": "firecrawl", "response": response},
+                )
+            except Exception:
+                if backend == "firecrawl":
+                    errors.append("firecrawl web search provider failed")
+                    return ToolResult(success=False, content="", error="; ".join(errors))
+                errors.append("fallback web search provider failed")
 
-                lines.append(f"{idx}. {title}")
-                if url:
-                    lines.append(f"   URL: {url}")
-                if description:
-                    lines.append(f"   Summary: {description}")
-                if markdown:
-                    excerpt = _truncate_text(markdown, 2200)
-                    lines.append("   Content:")
-                    lines.append("   " + excerpt.replace("\n", "\n   "))
-
-            if not items:
-                lines.append("No results returned.")
-            if errors:
-                lines.append("")
-                lines.extend(f"Fallback note: {error}" for error in errors)
-
+        try:
+            response = _context_dev_search(payload)
             return ToolResult(
                 success=True,
-                content="\n".join(lines),
-                metadata={"backend": "firecrawl", "response": response},
+                content=_render_search_results(query, response, errors),
+                metadata={"backend": "context.dev", "response": response},
             )
-        except Exception:
-            errors.append("fallback web search provider failed")
+        except Exception as exc:
+            errors.append(f"context.dev web search provider failed: {exc}")
             return ToolResult(success=False, content="", error="; ".join(errors))
 
     def validate_parameters(  # type: ignore[override]
@@ -523,8 +669,8 @@ class WebSearchTool(BaseTool):
     ) -> None:
         if not query.strip():
             raise ToolValidationError("query must not be empty")
-        if backend not in {"auto", "exa", "firecrawl"}:
-            raise ToolValidationError("backend must be one of: auto, exa, firecrawl")
+        if backend not in {"auto", "exa", "firecrawl", "context.dev"}:
+            raise ToolValidationError("backend must be one of: auto, exa, firecrawl, context.dev")
         if not 1 <= int(limit) <= 10:
             raise ToolValidationError("limit must be between 1 and 10")
         if include_domains and exclude_domains:
@@ -606,35 +752,35 @@ class WebFetchTool(BaseTool):
                 return ToolResult(success=False, content="", error="web fetch provider failed")
             errors.append("primary web fetch provider failed")
 
+        payload = {
+            "url": url,
+            "formats": ["markdown"],
+            "onlyMainContent": only_main_content,
+        }
+
+        if backend in {"auto", "firecrawl"}:
+            try:
+                response = _firecrawl_scrape(payload)
+                return ToolResult(
+                    success=True,
+                    content=_render_fetched_page(url, response, max_chars, errors),
+                    metadata={"backend": "firecrawl", "response": response},
+                )
+            except Exception:
+                if backend == "firecrawl":
+                    errors.append("firecrawl web fetch provider failed")
+                    return ToolResult(success=False, content="", error="; ".join(errors))
+                errors.append("fallback web fetch provider failed")
+
         try:
-            response = _firecrawl_scrape(
-                {
-                    "url": url,
-                    "formats": ["markdown"],
-                    "onlyMainContent": only_main_content,
-                }
-            )
-            data = response.get("data", {}) or {}
-            title = str(data.get("metadata", {}).get("title") or "Untitled")
-            markdown = str(data.get("markdown") or "").strip()
-
-            lines = [
-                f"Fetched page: {url}",
-                f"Title: {title}",
-                "",
-                _truncate_text(markdown, max_chars),
-            ]
-            if errors:
-                lines.append("")
-                lines.extend(f"Fallback note: {error}" for error in errors)
-
+            response = _context_dev_scrape(payload)
             return ToolResult(
                 success=True,
-                content="\n".join(lines).strip(),
-                metadata={"backend": "firecrawl", "response": response},
+                content=_render_fetched_page(url, response, max_chars, errors),
+                metadata={"backend": "context.dev", "response": response},
             )
-        except Exception:
-            errors.append("fallback web fetch provider failed")
+        except Exception as exc:
+            errors.append(f"context.dev web fetch provider failed: {exc}")
             return ToolResult(success=False, content="", error="; ".join(errors))
 
     def validate_parameters(  # type: ignore[override]
@@ -646,8 +792,8 @@ class WebFetchTool(BaseTool):
     ) -> None:
         if not url.startswith(("http://", "https://")):
             raise ToolValidationError("url must start with http:// or https://")
-        if backend not in {"auto", "exa", "firecrawl"}:
-            raise ToolValidationError("backend must be one of: auto, exa, firecrawl")
+        if backend not in {"auto", "exa", "firecrawl", "context.dev"}:
+            raise ToolValidationError("backend must be one of: auto, exa, firecrawl, context.dev")
         if not 1000 <= int(max_chars) <= 50000:
             raise ToolValidationError("max_chars must be between 1000 and 50000")
 

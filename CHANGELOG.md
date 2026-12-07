@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Context.dev is a third built-in provider for `web_search` and `web_fetch`**: Context.dev
+  serves search and scrape without an account, so it joins Exa and Firecrawl as a keyless
+  option. `auto` now tries Exa, then Firecrawl, then Context.dev, and only reports failure when
+  all three fail instead of stopping at the second; `backend="context.dev"` pins it. Keyless
+  search returns titles, URLs, and descriptions (its per-result Markdown needs an account), so
+  `fetch_content=True` asks for Markdown only when `CONTEXT_DEV_API_KEY` is set, and a keyless
+  scrape requests `sharedParams.mainContentOnly` because the top-level `mainContentOnly` alias
+  is refused with `KEYLESS_OPTION_REQUIRES_KEY`. A refused request raises the provider's own
+  message rather than a bare HTTP status, and an empty `markdown.data` behind
+  `success: false` (for example a 404) is treated as an error so it cannot look like an empty
+  page. The endpoint is overridable with `ANKA_CONTEXT_DEV_API_URL` / `CONTEXT_DEV_API_URL`.
+  Search-result and fetched-page rendering moved into `_render_search_results` /
+  `_render_fetched_page` so all three providers share one format.
+
 ## [0.18.8] — 2026-11-09
 
 ### Added
