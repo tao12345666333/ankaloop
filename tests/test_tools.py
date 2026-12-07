@@ -285,6 +285,284 @@ def test_web_fetch_tool_auto_prefers_exa():
     firecrawl_call.assert_not_called()
 
 
+class _FakeContextDevResponse:
+    def __init__(self, status_code, body):
+        self.status_code = status_code
+        self._body = body
+
+    def json(self):
+        if isinstance(self._body, str):
+            raise ValueError("not json")
+        return self._body
+
+
+def _context_dev_env(monkeypatch, key=None):
+    from ankaloop import tools
+
+    monkeypatch.setattr(tools, "_context_dev_api_base", lambda: "https://api.context.dev/v1")
+    if key is None:
+        monkeypatch.delenv("ANKA_CONTEXT_DEV_API_KEY", raising=False)
+        monkeypatch.delenv("CONTEXT_DEV_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("CONTEXT_DEV_API_KEY", key)
+
+
+def test_context_dev_search_maps_results_and_skips_keyless_markdown(monkeypatch):
+    from ankaloop import tools
+
+    _context_dev_env(monkeypatch)
+    body = {
+        "results": [
+            {
+                "url": "https://docs.python.org/3/library/asyncio.html",
+                "title": "asyncio",
+                "description": "Asynchronous I/O",
+                "markdown": {"markdown": None, "code": "NOT_REQUESTED"},
+            }
+        ],
+        "request_id": "req-1",
+    }
+    with patch("ankaloop.tools.httpx.post", return_value=_FakeContextDevResponse(200, body)) as post:
+        response = tools._context_dev_search({"query": "asyncio", "limit": 3})
+
+    sent = post.call_args.kwargs["json"]
+    assert sent == {"query": "asyncio", "numResults": 3}
+    assert "markdownOptions" not in sent
+    assert post.call_args.kwargs["headers"] == {"Content-Type": "application/json"}
+    assert response["data"]["web"] == [
+        {
+            "title": "asyncio",
+            "url": "https://docs.python.org/3/library/asyncio.html",
+            "description": "Asynchronous I/O",
+        }
+    ]
+
+
+def test_context_dev_search_requests_markdown_when_api_key_is_set(monkeypatch):
+    from ankaloop import tools
+
+    _context_dev_env(monkeypatch, key="ctx-test-key")
+    body = {
+        "results": [
+            {
+                "url": "https://example.com",
+                "title": "Example",
+                "description": "Example page",
+                "markdown": {"markdown": "# Example", "code": "SUCCESS"},
+            }
+        ]
+    }
+    with patch("ankaloop.tools.httpx.post", return_value=_FakeContextDevResponse(200, body)) as post:
+        response = tools._context_dev_search(
+            {"query": "example", "limit": 1, "scrapeOptions": {"formats": ["markdown"]}}
+        )
+
+    sent = post.call_args.kwargs["json"]
+    assert sent["markdownOptions"] == {"enabled": True}
+    assert post.call_args.kwargs["headers"]["Authorization"] == "Bearer ctx-test-key"
+    assert response["data"]["web"][0]["markdown"] == "# Example"
+
+
+def test_context_dev_keyless_refusal_surfaces_provider_message(monkeypatch):
+    from ankaloop import tools
+
+    _context_dev_env(monkeypatch)
+    body = {
+        "message": "Keyless requests cannot use markdownOptions.enabled.",
+        "error_code": "KEYLESS_OPTION_REQUIRES_KEY",
+    }
+    with (
+        patch("ankaloop.tools.httpx.post", return_value=_FakeContextDevResponse(401, body)),
+        pytest.raises(tools.ToolExecutionError) as excinfo,
+    ):
+        tools._call_context_dev("/web/search", {"query": "x"})
+
+    assert "HTTP 401" not in str(excinfo.value)
+    assert "Keyless requests cannot use markdownOptions.enabled." in str(excinfo.value)
+
+
+def test_context_dev_scrape_treats_failed_extraction_as_error(monkeypatch):
+    from ankaloop import tools
+
+    _context_dev_env(monkeypatch)
+    body = {
+        "url": "https://example.com/missing",
+        "markdown": {
+            "requested": True,
+            "success": False,
+            "data": None,
+            "error_code": "NOT_FOUND",
+            "message": "The page returned HTTP 404.",
+        },
+        "metadata": {},
+    }
+    with (
+        patch("ankaloop.tools.httpx.post", return_value=_FakeContextDevResponse(200, body)),
+        pytest.raises(tools.ToolExecutionError, match="HTTP 404"),
+    ):
+        tools._context_dev_scrape({"url": "https://example.com/missing"})
+
+
+def test_context_dev_scrape_uses_shared_main_content_option(monkeypatch):
+    from ankaloop import tools
+
+    _context_dev_env(monkeypatch)
+    body = {
+        "url": "https://example.com",
+        "markdown": {"requested": True, "success": True, "data": "# Example\n\nBody.", "code": "SUCCESS"},
+        "metadata": {"title": "Example Domain"},
+    }
+    with patch("ankaloop.tools.httpx.post", return_value=_FakeContextDevResponse(200, body)) as post:
+        response = tools._context_dev_scrape({"url": "https://example.com", "onlyMainContent": True})
+
+    sent = post.call_args.kwargs["json"]
+    assert sent["formats"] == {"markdown": True}
+    assert sent["sharedParams"] == {"mainContentOnly": True}
+    assert "mainContentOnly" not in sent
+    assert response["data"]["markdown"].startswith("# Example")
+    assert response["data"]["metadata"]["title"] == "Example Domain"
+
+
+def test_context_dev_scrape_sends_explicit_main_content_flag(monkeypatch):
+    """onlyMainContent=False must be sent, not dropped in favour of a server default."""
+    from ankaloop import tools
+
+    _context_dev_env(monkeypatch)
+    body = {
+        "url": "https://example.com",
+        "markdown": {"requested": True, "success": True, "data": "# Example\n\nBody.", "code": "SUCCESS"},
+        "metadata": {"title": "Example Domain"},
+    }
+    with patch("ankaloop.tools.httpx.post", return_value=_FakeContextDevResponse(200, body)) as post:
+        tools._context_dev_scrape({"url": "https://example.com", "onlyMainContent": False})
+
+    sent = post.call_args.kwargs["json"]
+    assert sent["sharedParams"] == {"mainContentOnly": False}
+    assert "mainContentOnly" not in sent
+
+
+def test_web_search_tool_pinned_exa_with_domain_filter_uses_firecrawl(monkeypatch):
+    """Exa cannot filter domains, so a pinned exa search hands off to Firecrawl."""
+    from ankaloop import tools
+
+    tool = WebSearchTool()
+    _context_dev_env(monkeypatch)
+    firecrawl_response = {
+        "data": {"web": [{"title": "Python Docs", "url": "https://docs.python.org", "description": "Python"}]}
+    }
+
+    with (
+        patch("ankaloop.tools._call_exa_tool") as exa_call,
+        patch("ankaloop.tools._firecrawl_search", return_value=firecrawl_response) as firecrawl_call,
+        patch("ankaloop.tools._context_dev_search") as context_dev_call,
+    ):
+        result = tool.execute(query="python", backend="exa", include_domains=["docs.python.org"])
+
+    assert result.success
+    assert result.metadata["backend"] == "firecrawl"
+    assert "Python Docs" in result.content
+    exa_call.assert_not_called()
+    context_dev_call.assert_not_called()
+    # The domain filter has to reach Firecrawl, or the handoff loses the constraint.
+    assert firecrawl_call.call_args.args[0]["includeDomains"] == ["docs.python.org"]
+
+
+def test_web_search_tool_falls_back_to_context_dev(monkeypatch):
+    tool = WebSearchTool()
+    _context_dev_env(monkeypatch)
+    context_dev_response = {
+        "data": {"web": [{"title": "Context Docs", "url": "https://docs.context.dev", "description": "Search API"}]}
+    }
+
+    with (
+        patch("ankaloop.tools._call_exa_tool", side_effect=Exception("exa unavailable")),
+        patch("ankaloop.tools._firecrawl_search", side_effect=Exception("firecrawl unavailable")),
+        patch("ankaloop.tools._context_dev_search", return_value=context_dev_response) as context_dev_call,
+    ):
+        result = tool.execute(query="context dev", backend="auto")
+
+    assert result.success
+    assert "Context Docs" in result.content
+    assert "https://docs.context.dev" in result.content
+    assert "Fallback note: exa web search provider failed: exa unavailable" in result.content
+    assert "Fallback note: firecrawl web search provider failed: firecrawl unavailable" in result.content
+    assert result.metadata["backend"] == "context.dev"
+    context_dev_call.assert_called_once()
+
+
+def test_web_search_tool_notes_missing_content_when_keyless(monkeypatch):
+    """fetch_content=True without a key must say the content was skipped."""
+    tool = WebSearchTool()
+    _context_dev_env(monkeypatch)
+    context_dev_response = {
+        "data": {"web": [{"title": "Context Docs", "url": "https://docs.context.dev", "description": "Search API"}]}
+    }
+
+    with (
+        patch("ankaloop.tools._call_exa_tool", side_effect=Exception("exa unavailable")),
+        patch("ankaloop.tools._firecrawl_search", side_effect=Exception("firecrawl unavailable")),
+        patch("ankaloop.tools._context_dev_search", return_value=context_dev_response),
+    ):
+        result = tool.execute(query="context dev", backend="auto", fetch_content=True)
+
+    assert result.success
+    assert "CONTEXT_DEV_API_KEY" in result.content
+
+
+def test_web_search_tool_omits_the_keyless_note_when_a_key_is_set(monkeypatch):
+    tool = WebSearchTool()
+    _context_dev_env(monkeypatch, key="ctx-test-key")
+    context_dev_response = {
+        "data": {"web": [{"title": "Context Docs", "url": "https://docs.context.dev", "description": "Search API"}]}
+    }
+
+    with (
+        patch("ankaloop.tools._call_exa_tool", side_effect=Exception("exa unavailable")),
+        patch("ankaloop.tools._firecrawl_search", side_effect=Exception("firecrawl unavailable")),
+        patch("ankaloop.tools._context_dev_search", return_value=context_dev_response),
+    ):
+        result = tool.execute(query="context dev", backend="auto", fetch_content=True)
+
+    assert result.success
+    assert "CONTEXT_DEV_API_KEY" not in result.content
+
+
+def test_web_search_tool_context_dev_backend_does_not_silently_fall_through(monkeypatch):
+    tool = WebSearchTool()
+    _context_dev_env(monkeypatch)
+
+    with (
+        patch("ankaloop.tools._call_exa_tool") as exa_call,
+        patch("ankaloop.tools._firecrawl_search") as firecrawl_call,
+        patch("ankaloop.tools._context_dev_search", side_effect=Exception("rate limited")),
+    ):
+        result = tool.execute(query="context dev", backend="context.dev")
+
+    assert not result.success
+    assert "context.dev web search provider failed" in (result.error or "")
+    exa_call.assert_not_called()
+    firecrawl_call.assert_not_called()
+
+
+def test_web_fetch_tool_falls_back_to_context_dev(monkeypatch):
+    tool = WebFetchTool()
+    _context_dev_env(monkeypatch)
+    context_dev_response = {"data": {"markdown": "# Example\n\nFetched body.", "metadata": {"title": "Example Page"}}}
+
+    with (
+        patch("ankaloop.tools._call_exa_tool", side_effect=Exception("exa unavailable")),
+        patch("ankaloop.tools._firecrawl_scrape", side_effect=Exception("firecrawl unavailable")),
+        patch("ankaloop.tools._context_dev_scrape", return_value=context_dev_response) as context_dev_call,
+    ):
+        result = tool.execute(url="https://example.com", backend="auto")
+
+    assert result.success
+    assert "Example Page" in result.content
+    assert "Fetched body." in result.content
+    assert result.metadata["backend"] == "context.dev"
+    context_dev_call.assert_called_once()
+
+
 class TestTodoTool:
     """Tests for TodoTool."""
 

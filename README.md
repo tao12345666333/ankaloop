@@ -248,6 +248,33 @@ variables override the TOML values. See the [tracing guide](docs/tracing.md).
 
 </details>
 
+<details>
+<summary><strong>Web search and fetch providers</strong></summary>
+
+`web_search` and `web_fetch` work with no configuration. In `auto` mode they try Exa, then
+Firecrawl, then Context.dev, and fall through to the next provider when one fails:
+
+| Provider | Keyless | Notes |
+|----------|---------|-------|
+| Exa | ✅ | MCP at `mcp.exa.ai`; skipped when domain filters are set |
+| Firecrawl | ✅ | MCP at `mcp.firecrawl.dev`; `FIRECRAWL_API_KEY` switches to the REST API |
+| Context.dev | ✅ | REST at `api.context.dev`; keyless search returns titles, URLs, and descriptions, and keyless scrape returns page Markdown. Per-result search Markdown needs a key |
+
+Pass `backend` (`auto`, `exa`, `firecrawl`, `context.dev`) to `web_search` or `web_fetch` to
+pick one provider. API keys raise provider limits and unlock the options keyless requests
+refuse; each is read from the environment:
+
+```bash
+export FIRECRAWL_API_KEY="fc-..."     # Firecrawl REST instead of the keyless MCP tier
+export CONTEXT_DEV_API_KEY="ctx-..."  # keyless limits lifted, per-result Markdown enabled
+```
+
+The Context.dev endpoint can be redirected with `ANKA_CONTEXT_DEV_API_URL` or
+`CONTEXT_DEV_API_URL` (the keyless default is `https://api.context.dev/v1`), matching the
+`ANKA_FIRECRAWL_API_URL` / `ANKA_EXA_MCP_URL` overrides.
+
+</details>
+
 See the [quick-start guide](docs/QUICK_START.md), [skills and commands guide](docs/skills-and-commands.md),
 [hooks guide](docs/hooks.md), and [tracing guide](docs/tracing.md) for more configuration examples.
 
