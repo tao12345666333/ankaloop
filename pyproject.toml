@@ -52,7 +52,10 @@ dependencies = [
 [project.optional-dependencies]
 anthropic = []
 telegram = [
-  "python-telegram-bot>=21.0",
+  # PTB 22.2+ caps httpx at <0.29. Keep that floor so a resolver cannot
+  # satisfy a newer httpx by silently downgrading PTB to 22.1, which lacks
+  # the cap and has never been tested against httpx 0.29.
+  "python-telegram-bot>=22.2",
   "requests>=2.31.0",
   "telegramify-markdown>=1.0.0,<2",
   "croniter>=1.3.0",
