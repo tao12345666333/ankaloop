@@ -110,3 +110,34 @@ disallow_untyped_defs = false
 [[tool.mypy.overrides]]
 module = ["croniter", "requests"]
 ignore_missing_imports = true
+
+[tool.uv]
+# Security floors for transitive dependencies.
+#
+# These packages are not imported by AnkaLoop itself; they arrive through mcp,
+# fastmcp, requests and pytest/rich. Pinning them here keeps the lockfile above
+# the versions that carry known advisories without adding runtime requirements
+# that would constrain downstream consumers.
+#
+# Bump these when a new advisory lands, and drop entries once the parent
+# package's own lower bound is already above the fixed version.
+constraint-dependencies = [
+  # PyJWT: PyJWKClient SSRF / algorithm-confusion / DoS fixes (CVE-2026-48522 .. -102275)
+  "pyjwt>=2.15.0",
+  # cryptography: buffer overflow (CVE-2026-39892), SECT subgroup attack (-26007),
+  # Bleichenbacher oracle in PKCS#7 (-69247), path building (-69249)
+  "cryptography>=50.0.0",
+  # urllib3: proxy TLS override (CVE-2026-97687), streaming DoS (-97688, -97689),
+  # decompression-bomb bypass (-21441, -44432), header leak on redirect (-44431)
+  "urllib3>=2.8.0",
+  # anyio: TLSStream IDNA2003 hostname spoofing (CVE-2026-63374)
+  "anyio>=4.14.2",
+  # dnspython: CPU/memory exhaustion in name parsing (CVE-2026-114605, -128089)
+  "dnspython>=2.9.2",
+  # pygments: GUID-matching ReDoS (CVE-2026-4539)
+  "pygments>=2.20.0",
+  # python-dotenv: symlink follow in set_key (CVE-2026-28684)
+  "python-dotenv>=1.2.2",
+  # pydantic-settings: NestedSecretsSettingsSource symlink escape (CVE-2026-58203)
+  "pydantic-settings>=2.14.2",
+]
