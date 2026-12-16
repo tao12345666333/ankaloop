@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+import threading
+import time
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +34,86 @@ MODELS_DEV_API_URL = "https://models.dev/api.json"
 
 # Cache TTL (7 days)
 DEFAULT_CACHE_TTL_DAYS = 7
+
+# In-memory cache of the parsed models.json keyed by (path, mtime_ns, size).
+_PARSED_CACHE: tuple[tuple[Path, int, int], ModelsDatabase] | None = None
+
+_CLOUD_REGION_PREFIX_RE = re.compile(r"^(?:us|eu|ap|global|apac|emea)\.", re.IGNORECASE)
+_CLOUD_VENDOR_PREFIX_RE = re.compile(
+    r"^(?:anthropic|openai|google|meta|amazon|deepseek|mistral|mistralai|cohere|xai|zai|moonshot|minimax|qwen)\.",
+    re.IGNORECASE,
+)
+_BEDROCK_VERSION_SUFFIX_RE = re.compile(r"-v\d+(?::\d+)?$", re.IGNORECASE)
+_VERSION_NUM_RE = re.compile(r"\d+")
+_NON_CHAT_MARKERS = ("embedding", "tts", "-image", "-imagine", "-vision-ocr", "whisper", "moderation")
+
+
+def normalize_model_id_candidates(model_name: str) -> list[str]:
+    """Generate ordered normalized lookup candidates for a raw model ID.
+
+    AI gateways frequently wrap upstream IDs with routing prefixes and variant
+    suffixes, such as ``my-gw/openrouter/anthropic/claude-sonnet-5-5:thinking``,
+    ``us.anthropic.claude-sonnet-5-5-v1:0``, or ``deepseek-v4-flash@team``.
+    Returning candidates from most specific to most stripped lets lookups hit
+    exact entries before falling back to stripped upstream IDs.
+    """
+    raw = model_name.strip()
+    if not raw:
+        return []
+
+    seen: set[str] = set()
+    candidates: list[str] = []
+
+    def add(value: str) -> None:
+        cleaned = value.strip()
+        if cleaned and cleaned.lower() not in seen:
+            seen.add(cleaned.lower())
+            candidates.append(cleaned)
+
+    def expand_variants(value: str) -> None:
+        add(value)
+        # Strip @group / @snapshot and :variant suffixes (e.g. :free, :thinking, -v1:0).
+        base = value
+        if "@" in base:
+            base = base.split("@", 1)[0]
+            add(base)
+        if ":" in base:
+            without_colon = base.split(":", 1)[0]
+            add(without_colon)
+            stripped_bedrock = _BEDROCK_VERSION_SUFFIX_RE.sub("", without_colon)
+            add(stripped_bedrock)
+        stripped_bedrock = _BEDROCK_VERSION_SUFFIX_RE.sub("", base)
+        add(stripped_bedrock)
+
+        # Strip cloud region / vendor dot-prefixes (e.g. us.anthropic.claude-...).
+        for item in list(candidates):
+            dot_stripped = _CLOUD_REGION_PREFIX_RE.sub("", item)
+            dot_stripped = _CLOUD_VENDOR_PREFIX_RE.sub("", dot_stripped)
+            add(dot_stripped)
+
+    expand_variants(raw)
+
+    # Progressively strip slash-delimited gateway prefixes from left to right.
+    if "/" in raw:
+        parts = [part for part in raw.split("/") if part]
+        for idx in range(1, len(parts)):
+            expand_variants("/".join(parts[idx:]))
+
+    return candidates
+
+
+def _versions_compatible(needle: str, haystack: str, match_pos: int) -> bool:
+    """Prevent a versioned key from matching a different major/minor version."""
+    key_version = _VERSION_NUM_RE.search(needle)
+    if key_version is None:
+        return True
+    after_key = _VERSION_NUM_RE.match(haystack, match_pos + len(needle))
+    return after_key is None or after_key.group() == key_version.group()
+
+
+def _is_non_chat_model(model_id: str) -> bool:
+    lower = model_id.lower()
+    return any(marker in lower for marker in _NON_CHAT_MARKERS)
 
 
 @dataclass
@@ -123,7 +206,7 @@ class ModelsDatabase:
 
         return cls(
             providers=providers,
-            fetched_at=datetime.utcnow().isoformat(),
+            fetched_at=datetime.now(UTC).isoformat(),
         )
 
     def get_provider(self, provider_id: str) -> ProviderInfo | None:
@@ -144,27 +227,75 @@ class ModelsDatabase:
             return model.context_window
         return DEFAULT_CONTEXT_WINDOW
 
-    def find_model_by_name(self, model_name: str) -> tuple[ModelInfo | None, ProviderInfo | None]:
-        """Find a model by name or ID across all providers.
+    def find_model_by_name(
+        self,
+        model_name: str,
+        provider_id: str | None = None,
+    ) -> tuple[ModelInfo | None, ProviderInfo | None]:
+        """Find a model by name or ID across providers, normalizing gateway IDs.
 
         Returns (model_info, provider_info) or (None, None) if not found.
         """
-        model_lower = model_name.lower()
+        candidates = normalize_model_id_candidates(model_name)
+        if not candidates:
+            return None, None
+        candidates_lower = [c.lower() for c in candidates]
+        raw_non_chat = _is_non_chat_model(model_name)
 
-        for provider in self.providers.values():
-            for model in provider.models.values():
-                # Exact match
-                if model.id == model_name or model.id.lower() == model_lower:
-                    return model, provider
-                # Name match
-                if model.name.lower() == model_lower:
-                    return model, provider
+        # Build prioritized provider list: explicit provider_id, then any
+        # provider matching a prefix of model_name (longest provider ID first).
+        priority_providers: list[ProviderInfo] = []
+        seen_pids: set[str] = set()
+        if provider_id and (p := self.providers.get(provider_id)) is not None:
+            priority_providers.append(p)
+            seen_pids.add(p.id)
+        if "/" in model_name:
+            lower_raw = model_name.lower()
+            for pid in sorted(self.providers.keys(), key=len, reverse=True):
+                if pid in seen_pids:
+                    continue
+                if lower_raw.startswith(pid.lower() + "/"):
+                    priority_providers.append(self.providers[pid])
+                    seen_pids.add(pid)
+        ordered_providers = priority_providers + [p for pid, p in self.providers.items() if pid not in seen_pids]
 
-        # Try partial matching
-        for provider in self.providers.values():
+        # 1. Exact ID or display-name match across normalized candidates.
+        for candidate, candidate_lower in zip(candidates, candidates_lower, strict=True):
+            for provider in ordered_providers:
+                direct = provider.models.get(candidate)
+                if direct is not None:
+                    return direct, provider
+                for model in provider.models.values():
+                    if model.id.lower() == candidate_lower or model.name.lower() == candidate_lower:
+                        return model, provider
+
+        # 2. Bidirectional substring match, preferring the longest matching DB
+        # model ID so gateway-prefixed IDs ("gw/openai/gpt-5.5-2026-05-13") and
+        # short aliases both resolve accurately without cross-version collisions.
+        best_match: tuple[int, int, ModelInfo, ProviderInfo] | None = None
+        for p_rank, provider in enumerate(ordered_providers):
             for model in provider.models.values():
-                if model_lower in model.id.lower() or model_lower in model.name.lower():
-                    return model, provider
+                if _is_non_chat_model(model.id) != raw_non_chat:
+                    continue
+                mid_lower = model.id.lower()
+                if len(mid_lower) < 4:
+                    continue
+                for candidate_lower in candidates_lower:
+                    pos = candidate_lower.find(mid_lower)
+                    if pos >= 0 and _versions_compatible(mid_lower, candidate_lower, pos):
+                        score = len(mid_lower)
+                        if best_match is None or (score, -p_rank) > (best_match[0], best_match[1]):
+                            best_match = (score, -p_rank, model, provider)
+                        break
+                    pos = mid_lower.find(candidate_lower)
+                    if len(candidate_lower) >= 4 and pos >= 0 and _versions_compatible(candidate_lower, mid_lower, pos):
+                        score = len(candidate_lower)
+                        if best_match is None or (score, -p_rank) > (best_match[0], best_match[1]):
+                            best_match = (score, -p_rank, model, provider)
+                        break
+
+        if best_match is not None:
+            return best_match[2], best_match[3]
 
         return None, None
 
@@ -288,30 +419,40 @@ def save_models_cache(db: ModelsDatabase) -> Path:
     Returns:
         Path to the cache file
     """
+    global _PARSED_CACHE
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
     with open(MODELS_CACHE_FILE, "w", encoding="utf-8") as f:
         json.dump(db.to_dict(), f, indent=2)
 
+    _PARSED_CACHE = None
     logger.info(f"Saved models cache to {MODELS_CACHE_FILE}")
     return MODELS_CACHE_FILE
 
 
 def load_models_cache() -> ModelsDatabase | None:
-    """Load models database from cache file.
+    """Load models database from cache file (with stat-keyed in-memory cache).
 
     Returns:
         ModelsDatabase if cache exists and is valid, None otherwise
     """
+    global _PARSED_CACHE
+
     if not MODELS_CACHE_FILE.exists():
         logger.debug("Models cache file does not exist")
         return None
 
     try:
+        stat = MODELS_CACHE_FILE.stat()
+        cache_key = (MODELS_CACHE_FILE, stat.st_mtime_ns, stat.st_size)
+        if _PARSED_CACHE is not None and _PARSED_CACHE[0] == cache_key:
+            return _PARSED_CACHE[1]
+
         with open(MODELS_CACHE_FILE, encoding="utf-8") as f:
             data = json.load(f)
 
         db = ModelsDatabase.from_dict(data)
+        _PARSED_CACHE = (cache_key, db)
         logger.debug(f"Loaded models cache from {MODELS_CACHE_FILE}")
         return db
     except Exception as e:
@@ -334,8 +475,10 @@ def is_cache_valid(ttl_days: int = DEFAULT_CACHE_TTL_DAYS) -> bool:
 
     try:
         fetched_at = datetime.fromisoformat(db.fetched_at)
+        if fetched_at.tzinfo is None:
+            fetched_at = fetched_at.replace(tzinfo=UTC)
         expiry = fetched_at + timedelta(days=ttl_days)
-        return datetime.utcnow() < expiry
+        return datetime.now(UTC) < expiry
     except Exception:
         return False
 
@@ -387,6 +530,8 @@ def delete_models_cache() -> bool:
     Returns:
         True if cache was deleted, False if it didn't exist
     """
+    global _PARSED_CACHE
+    _PARSED_CACHE = None
     if MODELS_CACHE_FILE.exists():
         MODELS_CACHE_FILE.unlink()
         logger.info(f"Deleted models cache: {MODELS_CACHE_FILE}")
@@ -398,6 +543,31 @@ def delete_models_cache() -> bool:
 # single source of truth in ``compaction`` so the offline table cannot drift
 # from the one used to size compaction thresholds.
 BUILTIN_MODELS: dict[str, int] = MODEL_CONTEXT_WINDOWS
+
+
+def lookup_context_window_from_database(
+    model_name: str,
+    provider_id: str | None = None,
+) -> int | None:
+    """Look up a model's context window from the cached models.dev database.
+
+    Returns ``None`` when the cached database does not contain a match, so
+    callers can distinguish authoritative DB entries from fallback guesses.
+    """
+    db = load_models_cache()
+    if not db:
+        return None
+
+    if provider_id:
+        model = db.get_model(provider_id, model_name)
+        if model and model.context_window > 0:
+            return model.context_window
+
+    model, _ = db.find_model_by_name(model_name, provider_id=provider_id)
+    if model and model.context_window > 0:
+        return model.context_window
+
+    return None
 
 
 def get_context_window_from_database(
@@ -413,19 +583,9 @@ def get_context_window_from_database(
     Returns:
         Context window size in tokens
     """
-    # Try to load from database
-    db = load_models_cache()
-
-    if db:
-        if provider_id:
-            model = db.get_model(provider_id, model_name)
-            if model:
-                return model.context_window
-
-        # Try to find by name
-        model, _ = db.find_model_by_name(model_name)
-        if model:
-            return model.context_window
+    db_window = lookup_context_window_from_database(model_name, provider_id=provider_id)
+    if db_window is not None:
+        return db_window
 
     # Built-in table (substring matching handles provider prefixes and dated
     # snapshots such as "openai/gpt-5.5-2026-05-13").
@@ -455,11 +615,167 @@ def lookup_output_limit_from_database(
             if model and model.output_limit > 0:
                 return model.output_limit
 
-        model, _ = db.find_model_by_name(model_name)
+        model, _ = db.find_model_by_name(model_name, provider_id=provider_id)
         if model and model.output_limit > 0:
             return model.output_limit
 
     return None
+
+
+# Cache of base URLs recently probed via `/models`: normalized_url -> monotonic timestamp.
+_GATEWAY_PROBE_LOCK = threading.Lock()
+_GATEWAY_PROBED_AT: dict[str, float] = {}
+_GATEWAY_PROBE_TTL_SECONDS = 600.0
+_OFFICIAL_NON_GATEWAY_HOSTS = frozenset({"api.openai.com", "api.anthropic.com"})
+
+
+def _positive_int(value: Any) -> int | None:
+    """Return ``int(value)`` when it is a positive integer (ignoring bools)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)) and value > 0:
+        return int(value)
+    if isinstance(value, str) and value.strip().isdigit():
+        parsed = int(value.strip())
+        return parsed if parsed > 0 else None
+    return None
+
+
+def _extract_gateway_entry_limits(entry: dict[str, Any]) -> tuple[int | None, int | None]:
+    """Extract ``(context_window, output_limit)`` from one OpenAI-compatible ``/models`` item."""
+    raw_limit = entry.get("limit")
+    limit_obj: dict[str, Any] = raw_limit if isinstance(raw_limit, dict) else {}
+    raw_top_provider = entry.get("top_provider")
+    top_provider: dict[str, Any] = raw_top_provider if isinstance(raw_top_provider, dict) else {}
+
+    context_candidates = (
+        entry.get("context_window"),
+        entry.get("context_length"),
+        entry.get("max_model_len"),
+        entry.get("max_input_tokens"),
+        entry.get("input_token_limit"),
+        limit_obj.get("context"),
+        top_provider.get("context_length"),
+    )
+    output_candidates = (
+        entry.get("max_output_tokens"),
+        entry.get("max_completion_tokens"),
+        entry.get("output_token_limit"),
+        limit_obj.get("output"),
+        top_provider.get("max_completion_tokens"),
+    )
+    context_window = next((v for c in context_candidates if (v := _positive_int(c)) is not None), None)
+    output_limit = next((v for c in output_candidates if (v := _positive_int(c)) is not None), None)
+    return context_window, output_limit
+
+
+def _parse_gateway_models_payload(payload: Any) -> dict[str, tuple[int | None, int | None]]:
+    """Parse ``{id: (context_window, output_limit)}`` from a ``/models`` JSON payload."""
+    if isinstance(payload, dict):
+        raw_items = payload.get("data")
+        if not isinstance(raw_items, list):
+            raw_items = payload.get("models")
+    elif isinstance(payload, list):
+        raw_items = payload
+    else:
+        return {}
+
+    if not isinstance(raw_items, list):
+        return {}
+
+    parsed: dict[str, tuple[int | None, int | None]] = {}
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        model_id = item.get("id") or item.get("model") or item.get("name")
+        if not isinstance(model_id, str) or not model_id.strip():
+            continue
+        ctx, out = _extract_gateway_entry_limits(item)
+        if ctx is not None or out is not None:
+            parsed[model_id.strip()] = (ctx, out)
+    return parsed
+
+
+def is_custom_gateway_base_url(base_url: str | None) -> bool:
+    """Return True when ``base_url`` points to a custom/gateway endpoint worth probing."""
+    if not base_url or not isinstance(base_url, str):
+        return False
+    from urllib.parse import urlparse
+
+    parsed = urlparse(base_url.strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return False
+    host = (parsed.hostname or "").lower()
+    return bool(host) and host not in _OFFICIAL_NON_GATEWAY_HOSTS
+
+
+def clear_gateway_probe_cache() -> None:
+    """Clear per-base_url gateway probe timestamps (primarily for tests)."""
+    with _GATEWAY_PROBE_LOCK:
+        _GATEWAY_PROBED_AT.clear()
+
+
+def discover_gateway_models(
+    base_url: str,
+    *,
+    api_key: str | None = None,
+    extra_headers: dict[str, str] | None = None,
+    timeout: float = 2.5,
+    force: bool = False,
+) -> dict[str, tuple[int | None, int | None]]:
+    """Probe an OpenAI-compatible gateway's ``/models`` endpoint and cache limits.
+
+    Best-effort and silent on failure: gateways that do not expose ``/models``
+    or omit context-window fields are negatively cached for
+    ``_GATEWAY_PROBE_TTL_SECONDS`` so repeated turns do not pay extra latency.
+    """
+    if not base_url or not isinstance(base_url, str):
+        return {}
+    norm_url = base_url.strip().rstrip("/")
+    if not norm_url:
+        return {}
+
+    now = time.monotonic()
+    if not force:
+        with _GATEWAY_PROBE_LOCK:
+            last_probe = _GATEWAY_PROBED_AT.get(norm_url)
+            if last_probe is not None and (now - last_probe) < _GATEWAY_PROBE_TTL_SECONDS:
+                return {}
+
+    # Mark probe attempt before the HTTP call so concurrent turns don't stampede.
+    with _GATEWAY_PROBE_LOCK:
+        _GATEWAY_PROBED_AT[norm_url] = now
+
+    models_url = f"{norm_url}/models"
+    headers = default_headers(extra_headers)
+    if api_key and not any(k.lower() == "authorization" for k in headers):
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    try:
+        response = httpx.get(models_url, headers=headers, timeout=timeout, follow_redirects=True)
+        response.raise_for_status()
+        payload = response.json()
+    except Exception as exc:
+        logger.debug("Gateway /models discovery skipped for %s: %s", norm_url, exc)
+        return {}
+
+    discovered = _parse_gateway_models_payload(payload)
+    if discovered:
+        from .compaction import register_gateway_model_metadata
+
+        for model_id, (ctx, out) in discovered.items():
+            register_gateway_model_metadata(
+                norm_url,
+                model_id,
+                context_window=ctx,
+                output_limit=out,
+            )
+        logger.info(
+            "Discovered context/output metadata for %d model(s) from gateway %s",
+            len(discovered),
+            norm_url,
+        )
+    return discovered
 
 
 def get_output_limit_from_database(

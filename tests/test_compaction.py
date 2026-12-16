@@ -534,3 +534,179 @@ class TestCreateCompactor:
         assert compactor.config.strategy == CompactionStrategy.HYBRID
         assert compactor.config.threshold_ratio == 0.8
         assert compactor.config.target_ratio == 0.4
+
+
+class TestRuntimeCalibrationAndCJKAndIncrementalCompaction:
+    """Tests for calibration, CJK token fallback, usage thresholds, and incremental summaries."""
+
+    def setup_method(self):
+        from ankaloop.compaction import clear_calibrated_context_windows
+
+        clear_calibrated_context_windows()
+
+    def teardown_method(self):
+        from ankaloop.compaction import clear_calibrated_context_windows
+
+        clear_calibrated_context_windows()
+
+    def test_runtime_calibration_overrides_unknown_default_and_respects_config_override(self):
+        from ankaloop.compaction import calibrate_model_context_window, resolve_model_context_window
+        from ankaloop.config import ModelConfig
+
+        with patch("ankaloop.models_db.load_models_cache", return_value=None):
+            initial = resolve_model_context_window("gw/private-model", base_url="https://gw.example/v1")
+            assert initial.source == "default"
+            assert initial.is_authoritative is False
+
+            calibrate_model_context_window("gw/private-model", 65_536, base_url="https://gw.example/v1")
+            calibrated = resolve_model_context_window("gw/private-model", base_url="https://gw.example/v1")
+            assert calibrated.window == 65_536
+            assert calibrated.source == "calibrated"
+            assert calibrated.is_authoritative is True
+
+            # Explicit user config still wins over calibration.
+            override = resolve_model_context_window(
+                "gw/private-model",
+                model_config=ModelConfig(context_window=131_072),
+                base_url="https://gw.example/v1",
+            )
+            assert override.window == 131_072
+            assert override.source == "config"
+
+    def test_cjk_fallback_estimator_does_not_underestimate_chinese(self):
+        chinese_text = "这是一段用于测试中文上下文估算准确性的长文本内容" * 20  # 460 CJK chars
+        tokens = estimate_tokens([{"role": "user", "content": chinese_text}], use_tiktoken=False)
+        # Naive len//4 gave 115; CJK-aware fallback counts ~1 token/ideograph.
+        assert tokens >= 450
+
+        ascii_text = "word " * 1000
+        ascii_tokens = estimate_tokens([{"role": "user", "content": ascii_text}], use_tiktoken=False)
+        assert 1200 <= ascii_tokens <= 1300
+
+    def test_effective_threshold_uses_window_minus_reserve_with_api_usage(self):
+        client = MagicMock()
+        config = CompactionConfig(reserve_tokens=20_000, soft_threshold_tokens=None)
+        with patch("ankaloop.models_db.load_models_cache", return_value=None):
+            compactor = SmartCompactor(client, model="claude-opus-4-5", config=config)
+        assert compactor.context_window == 200_000
+        assert compactor.effective_threshold_tokens(has_api_usage=True) == 180_000
+        assert compactor.effective_threshold_tokens(has_api_usage=False) == int(200_000 * 0.9 * 0.7)
+
+        capped_cfg = CompactionConfig(reserve_tokens=20_000, soft_threshold_tokens=150_000)
+        with patch("ankaloop.models_db.load_models_cache", return_value=None):
+            capped = SmartCompactor(client, model="gpt-5.5", config=capped_cfg)
+        assert capped.effective_threshold_tokens(has_api_usage=True) == 150_000
+        assert capped.effective_threshold_tokens(has_api_usage=False) == 150_000
+
+    def test_select_turns_to_compact_uses_token_budget(self):
+        from ankaloop.compaction import select_turns_to_compact
+        from ankaloop.session_state import CanonicalTurn
+
+        # 4 turns: turns 0..2 are ~500 tokens each, turn 3 is ~2000 tokens.
+        messages = []
+        turns = []
+        sizes = [2000, 2000, 2000, 8000]
+        for idx, chars in enumerate(sizes):
+            start = len(messages)
+            messages.append({"role": "user", "content": "u" * (chars // 2)})
+            messages.append({"role": "assistant", "content": "a" * (chars // 2)})
+            turns.append(
+                CanonicalTurn(turn_id=f"t{idx}", start_message=start, end_message=len(messages), completed_at="now")
+            )
+
+        # With keep_recent_tokens=1500, turn 3 alone (~2000) exceeds budget, so only turn 3 is preserved.
+        assert select_turns_to_compact(turns, messages, previous_covered_turns=0, keep_recent_tokens=1500) == 3
+        # With keep_recent_tokens=2700, turns 2+3 (~2500) fit, so turns 0..1 are compacted.
+        assert select_turns_to_compact(turns, messages, previous_covered_turns=0, keep_recent_tokens=2700) == 2
+
+    def test_incremental_summary_truncates_tools_disables_cache_and_validates(self):
+        from ankaloop.compaction import CompactionError
+        from ankaloop.llm import LLMResponse
+
+        captured_calls = []
+
+        class FakeClient:
+            def chat(self, **kwargs):
+                captured_calls.append(kwargs)
+                return LLMResponse(content="<active_task>Updated</active_task><goal>G</goal>", stop_reason="stop")
+
+        cfg = CompactionConfig(
+            preserve_last=0,
+            max_tool_chars_for_summary=400,
+            raise_on_summary_failure=True,
+        )
+        compactor = SmartCompactor(FakeClient(), model="gpt-5.5", config=cfg)
+
+        prior_and_new = [
+            {
+                "role": "assistant",
+                "content": "[Previous context compacted - 4 messages summarized]\n\n<active_task>Old</active_task><goal>Original</goal>",
+            },
+            {"role": "user", "content": "Run tests"},
+            {"role": "assistant", "content": "Checking", "reasoning_content": "SECRET_THINKING_TRACE"},
+            {"role": "tool", "tool_call_id": "c1", "name": "bash", "content": "X" * 5000},
+        ]
+        compacted, _ = compactor._summarize(prior_and_new)
+        assert len(captured_calls) == 1
+        call = captured_calls[0]
+        assert call["cache_retention"] == "none"
+        prompt_sent = call["messages"][1]["content"]
+        assert "<previous_summary>" in prompt_sent
+        assert "Original" in prompt_sent
+        assert "SECRET_THINKING_TRACE" not in prompt_sent
+        assert "chars omitted" in prompt_sent
+        assert "Updated" in compacted[0]["content"]
+
+        # Truncated summary fails strict validation instead of persisting partial garbage.
+        class TruncatedClient:
+            def chat(self, **_kwargs):
+                return LLMResponse(content="half written...", stop_reason="length")
+
+        strict_compactor = SmartCompactor(TruncatedClient(), model="gpt-5.5", config=cfg)
+        with pytest.raises(CompactionError, match="truncated"):
+            strict_compactor._summarize([{"role": "user", "content": "hi"}])
+
+        # Model attempting tool calls during summarization also fails strict validation.
+        class ToolCallingClient:
+            def chat(self, **_kwargs):
+                return LLMResponse(
+                    content="", tool_calls=[{"id": "1", "name": "bash", "arguments": "{}"}], stop_reason="tool_calls"
+                )
+
+        strict_compactor2 = SmartCompactor(ToolCallingClient(), model="gpt-5.5", config=cfg)
+        with pytest.raises(CompactionError, match="tool calls"):
+            strict_compactor2._summarize([{"role": "user", "content": "hi"}])
+
+    def test_compact_working_messages_keeps_system_and_tool_batches_intact(self):
+        from ankaloop.llm import LLMResponse
+
+        class FakeClient:
+            def chat(self, **_kwargs):
+                return LLMResponse(content="<active_task>Continue</active_task>", stop_reason="stop")
+
+        compactor = SmartCompactor(FakeClient(), model="gpt-5.5", config=CompactionConfig(keep_recent_tokens=100))
+        messages = [
+            {"role": "system", "content": "SYSTEM_PREFIX"},
+            {"role": "user", "content": "Step 1 " * 200},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}],
+            },
+            {"role": "tool", "tool_call_id": "c1", "name": "bash", "content": "old output " * 200},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}],
+            },
+            {"role": "tool", "tool_call_id": "c2", "name": "read_file", "content": "fresh output"},
+        ]
+
+        compacted, res = compactor.compact_working_messages(messages, keep_recent_tokens=50)
+        assert compacted[0] == {"role": "system", "content": "SYSTEM_PREFIX"}
+        assert compacted[1]["role"] == "assistant"
+        assert "Continue" in compacted[1]["content"]
+        # Latest tool batch (c2 assistant + c2 tool) stayed intact and paired.
+        assert compacted[-2]["tool_calls"][0]["id"] == "c2"
+        assert compacted[-1]["tool_call_id"] == "c2"
+        assert res.messages_removed >= 3

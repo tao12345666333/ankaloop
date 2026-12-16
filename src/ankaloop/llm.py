@@ -20,6 +20,7 @@ from .compaction import (
     estimate_request_tokens,
     get_model_context_window,
     get_model_output_limit,
+    resolve_model_context_window,
     resolve_model_output_limit,
 )
 from .config import ChatConfig, ModelConfig
@@ -94,22 +95,248 @@ class IncompleteStreamError(ProviderError):
 
 
 class ContextOverflowError(ProviderError):
-    """A local, non-retryable failure raised before an oversized model request."""
+    """A non-retryable failure when a request exceeds the model's context window.
+
+    May be raised locally by preflight validation (for authoritative windows) or
+    synthesized by :func:`classify_provider_error` when an upstream provider or
+    gateway rejects the request for exceeding its context limit.
+    """
 
     def __init__(
         self,
         *,
-        input_tokens: int,
-        input_limit: int,
-        context_window: int,
-        output_reserve: int,
+        input_tokens: int = 0,
+        input_limit: int = 0,
+        context_window: int = 0,
+        output_reserve: int = 0,
+        status_code: int | None = None,
+        from_provider: bool = False,
+        reported_context_window: int | None = None,
     ):
         self.input_tokens = input_tokens
         self.input_limit = input_limit
         self.context_window = context_window
         self.output_reserve = output_reserve
+        self.from_provider = from_provider
+        self.reported_context_window = reported_context_window
         self.timeline_emitted = False
-        super().__init__(ProviderErrorKind.CONTEXT_OVERFLOW)
+        super().__init__(ProviderErrorKind.CONTEXT_OVERFLOW, status_code=status_code)
+
+
+# Provider/gateway context-overflow error patterns (inspired by Pi's overflow.ts).
+# Checked before generic HTTP 4xx -> INVALID_REQUEST so unknown/gateway models
+# enter the overflow -> calibrate -> compact -> retry recovery path.
+_OVERFLOW_ERROR_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        r"prompt is too long",
+        r"input is too long for requested model",
+        r"exceeds the context window",
+        r"input token count\s*(?:\(\d[\d,]*\))?\s*exceeds the maximum",
+        r"maximum prompt length is \d+",
+        r"reduce the length of the (?:messages|prompt|completion)",
+        r"maximum context length is \d+",
+        r"context_length_exceeded",
+        r"model_context_window_exceeded",
+        r"exceeds the limit of \d+",
+        r"exceeds the available context size",
+        r"greater than the context length",
+        r"context window exceeds limit",
+        r"exceeded model token limit",
+        r"too large for model with \d+ maximum context length",
+        r"context length.*exceeded",
+        r"context window.*(?:exceeded|limit)",
+        r"exceeds.*(?:max|maximum).*(?:context|token|input)\s*(?:length|limit|size|tokens)",
+        r"(?:prompt|input|request|total)\s+tokens?.*exceed",
+        r"request too large.*tokens",
+        r"tokens?\s+exceed(?:s|ed)?\s+(?:the\s+)?(?:max|maximum|model)",
+        r"too many tokens",
+        r"request entity too large",
+        r"payload too large",
+    )
+)
+
+# Rate-limit / billing errors that sometimes mention "tokens" (e.g. TPM limits)
+# and must NOT be misclassified as context window overflow.
+_NON_OVERFLOW_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        r"rate\s*limit",
+        r"tokens?\s+per\s+minute",
+        r"\btpm\b",
+        r"\brpm\b",
+        r"too many requests",
+        r"quota\s+exceeded",
+        r"insufficient\s+(?:credits|balance|quota)",
+        r"spend\s+limit",
+        r"billing",
+    )
+)
+
+_REPORTED_WINDOW_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        r"maximum context length is (\d[\d,]*)",
+        r"max(?:imum)?\s+(?:context|prompt)\s+(?:length|size|window)\s*(?:is|of|:)\s*(\d[\d,]*)",
+        r"model with (\d[\d,]*)\s+maximum context",
+        r">\s*(\d[\d,]*)\s*(?:maximum|max|limit|tokens)",
+        r"exceeds the (?:maximum\s+(?:number of\s+)?tokens\s+allowed\s*\(|limit of )(\d[\d,]*)",
+        r"context window\s*(?:is|of|:)?\s*(\d[\d,]*)\s*tokens",
+    )
+)
+
+_SILENT_OVERFLOW_STOP_REASONS = frozenset(
+    {"length", "max_tokens", "max_output_tokens", "incomplete", "model_context_window_exceeded"}
+)
+
+
+def is_context_overflow_error(text: str, status_code: int | None = None) -> bool:
+    """Return True when a provider error message/status indicates context overflow."""
+    if status_code == 429:
+        return False
+    if text and any(p.search(text) for p in _NON_OVERFLOW_PATTERNS):
+        return False
+    if status_code == 413:
+        return True
+    if not text:
+        return False
+    return any(p.search(text) for p in _OVERFLOW_ERROR_PATTERNS)
+
+
+def extract_context_window_from_error(text: str) -> int | None:
+    """Extract a provider-reported context limit (in tokens) from an error string."""
+    if not text:
+        return None
+    for pattern in _REPORTED_WINDOW_PATTERNS:
+        match = pattern.search(text)
+        if match:
+            try:
+                value = int(match.group(1).replace(",", ""))
+                if 1024 <= value <= 10_000_000:
+                    return value
+            except ValueError:
+                continue
+    return None
+
+
+def is_silent_context_overflow(
+    response: LLMResponse,
+    context_window: int,
+    *,
+    authoritative_window: bool = False,
+) -> bool:
+    """Detect providers that signal context overflow inside a 200 OK response."""
+    usage = getattr(response, "usage", None)
+    if usage is None or context_window <= 0:
+        return False
+    if authoritative_window and usage.prompt_tokens > context_window:
+        return True
+    stop_reason = (getattr(response, "stop_reason", None) or "").strip().lower()
+    return (
+        stop_reason in _SILENT_OVERFLOW_STOP_REASONS
+        and not response.content
+        and not response.tool_calls
+        and usage.output_tokens == 0
+        and usage.prompt_tokens >= int(context_window * 0.95)
+    )
+
+
+def clamp_max_tokens_to_context(
+    requested_output: int,
+    estimated_input: int,
+    context_window: int,
+) -> int:
+    """Shrink an automatically-chosen ``max_tokens`` to fit the remaining window.
+
+    Prevents large default output caps (e.g. 32K/64K) from causing avoidable
+    ``input + max_tokens > context_window`` rejections when the prompt itself
+    still fits inside ``context_window``.
+    """
+    if context_window <= 0 or requested_output <= 0:
+        return requested_output
+    safety = 0 if context_window <= 4096 else min(4096, max(1024, int(estimated_input * 0.15)))
+    remaining = context_window - estimated_input - safety
+    if remaining <= 0:
+        return requested_output
+    floor = 1 if context_window <= 4096 else min(256, requested_output)
+    return min(requested_output, max(floor, remaining))
+
+
+PROMPT_CACHE_POLICIES = frozenset({"auto", "off", "short", "long"})
+
+
+def normalize_prompt_cache_policy(value: str | None) -> str:
+    """Normalize a configured prompt cache policy string."""
+    if value is None:
+        return "auto"
+    policy = str(value).strip().lower()
+    if not policy:
+        return "auto"
+    if policy not in PROMPT_CACHE_POLICIES:
+        allowed = ", ".join(sorted(PROMPT_CACHE_POLICIES))
+        raise ValueError(f"Unsupported prompt_cache {value!r}; expected one of: {allowed}")
+    return policy
+
+
+def _attach_cache_control(message: Message, cache_control: dict[str, str]) -> Message | None:
+    """Return a copy of ``message`` with ``cache_control`` on its trailing text block."""
+    content = message.get("content")
+    if isinstance(content, str):
+        if not content:
+            return None
+        updated = dict(message)
+        updated["content"] = [{"type": "text", "text": content, "cache_control": dict(cache_control)}]
+        return updated
+    if isinstance(content, list) and content:
+        blocks = [dict(block) if isinstance(block, dict) else block for block in content]
+        for idx in range(len(blocks) - 1, -1, -1):
+            block = blocks[idx]
+            if isinstance(block, dict) and block.get("type") == "text" and block.get("text"):
+                block["cache_control"] = dict(cache_control)
+                updated = dict(message)
+                updated["content"] = blocks
+                return updated
+    return None
+
+
+def _apply_anthropic_cache_breakpoints(
+    messages: list[Message],
+    *,
+    ttl: str | None = None,
+    include_tool_messages: bool = True,
+) -> list[Message]:
+    """Return a copy of ``messages`` with Anthropic prompt-cache breakpoints.
+
+    Marks two breakpoints (well within Anthropic's 4-breakpoint cap):
+    1. The trailing ``system`` message (static system prompt prefix).
+    2. The trailing ``user`` (or ``tool`` when supported) message (rolling
+       conversation prefix across turns and multi-step tool loops).
+    """
+    if not messages:
+        return messages
+    cc: dict[str, str] = {"type": "ephemeral"}
+    if ttl == "1h":
+        cc["ttl"] = "1h"
+
+    result = list(messages)
+    # Breakpoint 1: last system message.
+    for idx in range(len(result) - 1, -1, -1):
+        if result[idx].get("role") == "system":
+            patched = _attach_cache_control(result[idx], cc)
+            if patched is not None:
+                result[idx] = patched
+            break
+
+    # Breakpoint 2: rolling breakpoint on the last user (or tool) message.
+    eligible_roles = {"user", "tool"} if include_tool_messages else {"user"}
+    for idx in range(len(result) - 1, -1, -1):
+        if result[idx].get("role") in eligible_roles:
+            patched = _attach_cache_control(result[idx], cc)
+            if patched is not None:
+                result[idx] = patched
+                break
+
+    return result
 
 
 def _provider_status_code(error: BaseException) -> int | None:
@@ -160,6 +387,17 @@ def classify_provider_error(error: BaseException, *, partial_output: bool = Fals
         kind = ProviderErrorKind.AUTH
     elif status == 429 or "ratelimit" in names or "rate limit" in text:
         kind = ProviderErrorKind.RATE_LIMIT
+    elif is_context_overflow_error(text, status_code=status):
+        reported = extract_context_window_from_error(text)
+        return ContextOverflowError(
+            input_tokens=0,
+            input_limit=0,
+            context_window=reported or 0,
+            output_reserve=0,
+            status_code=status,
+            from_provider=True,
+            reported_context_window=reported,
+        )
     elif any(isinstance(item, (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException)) for item in chain) or (
         "timeout" in names
     ):
@@ -471,12 +709,124 @@ class BaseLLMClient(ABC):
         *,
         model_config: ModelConfig | None = None,
         provider_id: str | None = None,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        extra_headers: dict[str, str] | None = None,
+        prompt_cache: str | None = None,
     ) -> None:
-        """Configure model metadata used by the final request-size guard."""
+        """Configure model metadata used by the request-size guard and cache policy."""
         self._model_config = model_config
         self._provider_id = provider_id
-        self._request_limit_cache: dict[str, tuple[int, int]] = {}
+        self._base_url = base_url
+        self._api_key = api_key
+        self._extra_headers = dict(extra_headers) if extra_headers else None
+        self._prompt_cache = normalize_prompt_cache_policy(prompt_cache)
+        self._request_limit_cache: dict[str, tuple[int, int, bool]] = {}
         self._context_overflow_callback: Any | None = None
+
+    def invalidate_request_limit_cache(self) -> None:
+        """Clear cached model window/output limits (e.g. after runtime calibration)."""
+        cache = getattr(self, "_request_limit_cache", None)
+        if isinstance(cache, dict):
+            cache.clear()
+
+    def _resolve_model_limits(self, model: str) -> tuple[int, int, bool]:
+        """Resolve ``(context_window, configured_output, is_authoritative)`` for ``model``."""
+        model_config = getattr(self, "_model_config", None)
+        configured_model = getattr(self, "model", None)
+        model_config_id = getattr(model_config, "model_id", None)
+        if (model_config_id and model_config_id != model) or (model != configured_model and model_config_id != model):
+            model_config = None
+        provider_id = getattr(self, "_provider_id", None)
+        base_url = getattr(self, "_base_url", None)
+        limit_cache = getattr(self, "_request_limit_cache", {})
+        limits = limit_cache.get(model)
+        if limits is None:
+            resolution = resolve_model_context_window(
+                model,
+                provider_id=provider_id,
+                model_config=model_config,
+                base_url=base_url,
+            )
+            window = get_model_context_window(
+                model,
+                provider_id=provider_id,
+                model_config=model_config,
+            )
+            # If get_model_context_window was patched (e.g. in tests) or returned
+            # a value distinct from resolution, treat it as authoritative.
+            authoritative = resolution.is_authoritative or (window != resolution.window)
+            effective_window = window if window != resolution.window else resolution.window
+            configured_output = get_model_output_limit(
+                model,
+                provider_id=provider_id,
+                model_config=model_config,
+            )
+            limits = (effective_window, configured_output, authoritative)
+            limit_cache[model] = limits
+            self._request_limit_cache = limit_cache
+        return limits
+
+    def _clamp_auto_output_limit(
+        self,
+        default_output: int | None,
+        messages: list[Message],
+        tools: list[Message] | None,
+        *,
+        model: str,
+    ) -> int | None:
+        """Clamp an automatically selected output cap so it fits the remaining window."""
+        if default_output is None:
+            return None
+        context_window, _configured_output, authoritative = self._resolve_model_limits(model)
+        if not authoritative or context_window <= 0:
+            return default_output
+        estimated_input = estimate_request_tokens(messages, tools)
+        return clamp_max_tokens_to_context(default_output, estimated_input, context_window)
+
+    def _prepare_prompt_cache_messages(
+        self,
+        messages: list[Message],
+        *,
+        model: str,
+        cache_retention: str | None = None,
+    ) -> list[Message]:
+        """Apply provider-appropriate message-level cache breakpoints."""
+        policy = getattr(self, "_prompt_cache", "auto")
+        if policy == "off" or cache_retention == "none":
+            return messages
+        provider_id = (getattr(self, "_provider_id", None) or "").lower()
+        base_url = (getattr(self, "_base_url", None) or "").lower()
+        ttl = "1h" if policy == "long" else None
+        if provider_id == "anthropic":
+            return _apply_anthropic_cache_breakpoints(messages, ttl=ttl, include_tool_messages=True)
+        is_openrouter = provider_id == "openrouter" or "openrouter.ai" in base_url
+        if is_openrouter and "claude" in model.lower():
+            return _apply_anthropic_cache_breakpoints(messages, ttl=ttl, include_tool_messages=False)
+        return messages
+
+    def _resolve_prompt_cache_key(
+        self,
+        prompt_cache_key: str | None,
+        *,
+        cache_retention: str | None = None,
+    ) -> str | None:
+        """Return a sanitized ``prompt_cache_key`` when safe for the target provider."""
+        if not prompt_cache_key or cache_retention == "none":
+            return None
+        policy = getattr(self, "_prompt_cache", "auto")
+        if policy == "off":
+            return None
+        provider_id = (getattr(self, "_provider_id", None) or "").lower()
+        if provider_id != "openai":
+            return None
+        base_url = (getattr(self, "_base_url", None) or "").lower()
+        # Official OpenAI endpoints always support prompt_cache_key; for custom
+        # OpenAI-compatible gateways, forward it when the user explicitly opts in
+        # via prompt_cache="short" or "long".
+        if "api.openai.com" in base_url or policy in {"short", "long"}:
+            return prompt_cache_key[:64]
+        return None
 
     def set_context_overflow_callback(self, callback: Any | None) -> None:
         """Set a callback invoked when local request validation detects overflow."""
@@ -518,12 +868,35 @@ class BaseLLMClient(ABC):
             model,
             provider_id=provider_id,
             model_config=getattr(self, "_model_config", None),
+            base_url=getattr(self, "_base_url", None),
         )
         if resolved is None:
             _warn_unknown_output_limit(model, provider_id)
             if provider_id == "anthropic":
                 return DEFAULT_OUTPUT_LIMIT
         return resolved
+
+    def discover_gateway_metadata(self, *, timeout: float = 2.5) -> dict[str, tuple[int | None, int | None]]:
+        """Best-effort one-time probe of a custom gateway's ``/models`` endpoint.
+
+        Caches discovered ``(context_window, output_limit)`` metadata so unknown
+        gateway-prefixed or custom model IDs resolve their true window without
+        hardcoding or manual config.
+        """
+        base_url = getattr(self, "_base_url", None)
+        model_config = getattr(self, "_model_config", None)
+        if model_config and model_config.context_window and model_config.context_window > 0:
+            return {}
+        from .models_db import discover_gateway_models, is_custom_gateway_base_url
+
+        if not isinstance(base_url, str) or not is_custom_gateway_base_url(base_url):
+            return {}
+        return discover_gateway_models(
+            base_url,
+            api_key=getattr(self, "_api_key", None),
+            extra_headers=getattr(self, "_extra_headers", None),
+            timeout=timeout,
+        )
 
     def _validate_request_size(
         self,
@@ -533,35 +906,26 @@ class BaseLLMClient(ABC):
         model: str,
         max_tokens: int | None = None,
     ) -> None:
-        """Reject a known-oversized request before invoking a provider SDK."""
-        model_config = getattr(self, "_model_config", None)
-        configured_model = getattr(self, "model", None)
-        model_config_id = getattr(model_config, "model_id", None)
-        if (model_config_id and model_config_id != model) or (model != configured_model and model_config_id != model):
-            model_config = None
-        provider_id = getattr(self, "_provider_id", None)
-        limit_cache = getattr(self, "_request_limit_cache", {})
-        limits = limit_cache.get(model)
-        if limits is None:
-            limits = (
-                get_model_context_window(
-                    model,
-                    provider_id=provider_id,
-                    model_config=model_config,
-                ),
-                get_model_output_limit(
-                    model,
-                    provider_id=provider_id,
-                    model_config=model_config,
-                ),
-            )
-            limit_cache[model] = limits
-            self._request_limit_cache = limit_cache
-        context_window, configured_output = limits
-        requested_output = configured_output if max_tokens is None else max(0, int(max_tokens))
+        """Reject a known-oversized request before invoking a provider SDK.
+
+        Only enforces the local preflight guard when the context window comes
+        from an authoritative source (explicit config, runtime calibration,
+        models.dev DB, or built-in table). Unknown gateway models using a
+        guessed fallback window are allowed through so the upstream provider
+        acts as the source of truth and triggers reactive calibration/compaction
+        if needed.
+        """
+        context_window, configured_output, authoritative = self._resolve_model_limits(model)
+        if not authoritative:
+            return
+
+        input_tokens = estimate_request_tokens(messages, tools)
+        if max_tokens is None:
+            requested_output = clamp_max_tokens_to_context(configured_output, input_tokens, context_window)
+        else:
+            requested_output = max(0, int(max_tokens))
         output_reserve = min(requested_output, context_window)
         input_limit = max(context_window - output_reserve, 0)
-        input_tokens = estimate_request_tokens(messages, tools)
         if input_tokens > input_limit:
             error = ContextOverflowError(
                 input_tokens=input_tokens,
@@ -692,6 +1056,7 @@ class AnyLLMClient(BaseLLMClient):
         request_timeout: float | None = None,
         reasoning_effort: str | None = None,
         reasoning_as_content: bool = False,
+        prompt_cache: str | None = None,
     ):
         from any_llm import AnyLLM
 
@@ -711,7 +1076,14 @@ class AnyLLMClient(BaseLLMClient):
         # Legacy mode: fold reasoning into content when a step has no visible
         # content and flush reasoning-only steps into the content stream.
         self.reasoning_as_content = reasoning_as_content
-        self._configure_request_limits(model_config=model_config, provider_id=provider)
+        self._configure_request_limits(
+            model_config=model_config,
+            provider_id=provider,
+            base_url=base_url,
+            api_key=api_key,
+            extra_headers=extra_headers,
+            prompt_cache=prompt_cache,
+        )
 
     async def aclose(self) -> None:
         """Close the underlying any-llm provider's HTTP client."""
@@ -726,6 +1098,8 @@ class AnyLLMClient(BaseLLMClient):
         **kwargs,
     ) -> LLMResponse:
         model = kwargs.pop("model", self.model)
+        cache_retention = kwargs.pop("cache_retention", None)
+        prompt_cache_key = kwargs.pop("prompt_cache_key", None)
         output_limits = (
             kwargs.get("max_tokens"),
             kwargs.get("max_completion_tokens"),
@@ -738,18 +1112,34 @@ class AnyLLMClient(BaseLLMClient):
             max_tokens=_largest_output_limit(output_limits),
         )
         if _largest_output_limit(output_limits) is None:
-            default_output = self._default_output_limit(model)
+            default_output = self._clamp_auto_output_limit(
+                self._default_output_limit(model),
+                messages,
+                tools,
+                model=model,
+            )
             if default_output is not None:
                 kwargs["max_tokens"] = default_output
+        prepared_messages = self._prepare_prompt_cache_messages(
+            messages,
+            model=model,
+            cache_retention=cache_retention,
+        )
+        resolved_cache_key = self._resolve_prompt_cache_key(
+            prompt_cache_key,
+            cache_retention=cache_retention,
+        )
         callback = stream_callback
         stream = callback is not None
         params: dict[str, Any] = {
             "model": model,
-            "messages": messages,
+            "messages": prepared_messages,
             "stream": stream,
             "allow_running_loop": True,
             **kwargs,
         }
+        if resolved_cache_key is not None:
+            params.setdefault("prompt_cache_key", resolved_cache_key)
         if not stream:
             timeout = self._nonstreaming_request_timeout()
             if timeout is not None:
@@ -907,6 +1297,8 @@ class AnyLLMClient(BaseLLMClient):
     ) -> LLMResponse:
         """Send a cancellable asynchronous completion request."""
         model = kwargs.pop("model", self.model)
+        cache_retention = kwargs.pop("cache_retention", None)
+        prompt_cache_key = kwargs.pop("prompt_cache_key", None)
         output_limits = (
             kwargs.get("max_tokens"),
             kwargs.get("max_completion_tokens"),
@@ -919,15 +1311,31 @@ class AnyLLMClient(BaseLLMClient):
             max_tokens=_largest_output_limit(output_limits),
         )
         if _largest_output_limit(output_limits) is None:
-            default_output = self._default_output_limit(model)
+            default_output = self._clamp_auto_output_limit(
+                self._default_output_limit(model),
+                messages,
+                tools,
+                model=model,
+            )
             if default_output is not None:
                 kwargs["max_tokens"] = default_output
+        prepared_messages = self._prepare_prompt_cache_messages(
+            messages,
+            model=model,
+            cache_retention=cache_retention,
+        )
+        resolved_cache_key = self._resolve_prompt_cache_key(
+            prompt_cache_key,
+            cache_retention=cache_retention,
+        )
         params: dict[str, Any] = {
             "model": model,
-            "messages": messages,
+            "messages": prepared_messages,
             "stream": stream_callback is not None,
             **kwargs,
         }
+        if resolved_cache_key is not None:
+            params.setdefault("prompt_cache_key", resolved_cache_key)
         if stream_callback is None:
             timeout = self._nonstreaming_request_timeout()
             if timeout is not None:
@@ -1060,6 +1468,7 @@ class OpenAIClient(AnyLLMClient):
         request_timeout: float | None = None,
         reasoning_effort: str | None = None,
         reasoning_as_content: bool = False,
+        prompt_cache: str | None = None,
     ):
         super().__init__(
             "openai",
@@ -1071,6 +1480,7 @@ class OpenAIClient(AnyLLMClient):
             request_timeout,
             reasoning_effort,
             reasoning_as_content,
+            prompt_cache,
         )
 
 
@@ -1087,6 +1497,7 @@ class AnthropicClient(AnyLLMClient):
         request_timeout: float | None = None,
         reasoning_effort: str | None = None,
         reasoning_as_content: bool = False,
+        prompt_cache: str | None = None,
     ):
         super().__init__(
             "anthropic",
@@ -1098,6 +1509,7 @@ class AnthropicClient(AnyLLMClient):
             request_timeout,
             reasoning_effort,
             reasoning_as_content,
+            prompt_cache,
         )
 
 
@@ -1114,6 +1526,7 @@ class OpenAIResponsesClient(BaseLLMClient):
         request_timeout: float | None = None,
         reasoning_effort: str | None = None,
         reasoning_as_content: bool = False,
+        prompt_cache: str | None = None,
     ):
         from any_llm import AnyLLM
 
@@ -1132,7 +1545,14 @@ class OpenAIResponsesClient(BaseLLMClient):
         # Stored for interface uniformity; this client never folded reasoning
         # into content, so there is no legacy behavior to preserve here.
         self.reasoning_as_content = reasoning_as_content
-        self._configure_request_limits(model_config=model_config, provider_id="openai")
+        self._configure_request_limits(
+            model_config=model_config,
+            provider_id="openai",
+            base_url=base_url,
+            api_key=api_key,
+            extra_headers=extra_headers,
+            prompt_cache=prompt_cache,
+        )
 
     async def aclose(self) -> None:
         """Close the underlying any-llm provider's HTTP client."""
@@ -1160,6 +1580,8 @@ class OpenAIResponsesClient(BaseLLMClient):
             ]
 
         model = kwargs.pop("model", self.model)
+        cache_retention = kwargs.pop("cache_retention", None)
+        prompt_cache_key = kwargs.pop("prompt_cache_key", None)
         max_tokens = kwargs.pop("max_tokens", None)
         output_limit = _largest_output_limit((max_tokens, kwargs.get("max_output_tokens")))
         self._validate_request_size(
@@ -1169,7 +1591,16 @@ class OpenAIResponsesClient(BaseLLMClient):
             max_tokens=output_limit,
         )
         if output_limit is None:
-            max_tokens = self._default_output_limit(model)
+            max_tokens = self._clamp_auto_output_limit(
+                self._default_output_limit(model),
+                messages,
+                tools,
+                model=model,
+            )
+        resolved_cache_key = self._resolve_prompt_cache_key(
+            prompt_cache_key,
+            cache_retention=cache_retention,
+        )
         params: dict[str, Any] = {
             "model": model,
             "input_data": cast(Any, self._convert_messages(messages)),
@@ -1177,6 +1608,8 @@ class OpenAIResponsesClient(BaseLLMClient):
             "allow_running_loop": True,
             **kwargs,
         }
+        if resolved_cache_key is not None:
+            params.setdefault("prompt_cache_key", resolved_cache_key)
         if self.reasoning_effort is not None:
             params.setdefault("reasoning", {"effort": self.reasoning_effort})
         if max_tokens is not None:
@@ -1229,6 +1662,8 @@ class OpenAIResponsesClient(BaseLLMClient):
                 for tool in tools
             ]
         model = kwargs.pop("model", self.model)
+        cache_retention = kwargs.pop("cache_retention", None)
+        prompt_cache_key = kwargs.pop("prompt_cache_key", None)
         max_tokens = kwargs.pop("max_tokens", None)
         output_limit = _largest_output_limit((max_tokens, kwargs.get("max_output_tokens")))
         self._validate_request_size(
@@ -1238,13 +1673,24 @@ class OpenAIResponsesClient(BaseLLMClient):
             max_tokens=output_limit,
         )
         if output_limit is None:
-            max_tokens = self._default_output_limit(model)
+            max_tokens = self._clamp_auto_output_limit(
+                self._default_output_limit(model),
+                messages,
+                tools,
+                model=model,
+            )
+        resolved_cache_key = self._resolve_prompt_cache_key(
+            prompt_cache_key,
+            cache_retention=cache_retention,
+        )
         params: dict[str, Any] = {
             "model": model,
             "input_data": cast(Any, self._convert_messages(messages)),
             "tools": response_tools,
             **kwargs,
         }
+        if resolved_cache_key is not None:
+            params.setdefault("prompt_cache_key", resolved_cache_key)
         if self.reasoning_effort is not None:
             params.setdefault("reasoning", {"effort": self.reasoning_effort})
         if max_tokens is not None:
@@ -1422,6 +1868,7 @@ def create_llm_client(cfg: ChatConfig | None) -> BaseLLMClient:
     request_timeout = cfg.request_timeout_seconds if cfg else None
     reasoning_effort = (cfg.reasoning_effort if cfg else None) or os.environ.get("ANKA_REASONING_EFFORT")
     reasoning_as_content = bool(cfg.reasoning_as_content) if cfg else False
+    prompt_cache = (cfg.prompt_cache if cfg else None) or os.environ.get("ANKA_PROMPT_CACHE") or "auto"
 
     if api_type == "openai_responses":
         responses_base_url = (cfg.base_url if cfg else None) or os.environ.get(
@@ -1443,6 +1890,7 @@ def create_llm_client(cfg: ChatConfig | None) -> BaseLLMClient:
             request_timeout=request_timeout,
             reasoning_effort=reasoning_effort,
             reasoning_as_content=reasoning_as_content,
+            prompt_cache=prompt_cache,
         )
 
     base_url: str | None = cfg.base_url if cfg else None
@@ -1471,6 +1919,7 @@ def create_llm_client(cfg: ChatConfig | None) -> BaseLLMClient:
             request_timeout=request_timeout,
             reasoning_effort=reasoning_effort,
             reasoning_as_content=reasoning_as_content,
+            prompt_cache=prompt_cache,
         )
     if api_type == "anthropic":
         return AnthropicClient(
@@ -1488,6 +1937,7 @@ def create_llm_client(cfg: ChatConfig | None) -> BaseLLMClient:
             request_timeout=request_timeout,
             reasoning_effort=reasoning_effort,
             reasoning_as_content=reasoning_as_content,
+            prompt_cache=prompt_cache,
         )
     return AnyLLMClient(
         provider=api_type,
@@ -1505,4 +1955,5 @@ def create_llm_client(cfg: ChatConfig | None) -> BaseLLMClient:
         request_timeout=request_timeout,
         reasoning_effort=reasoning_effort,
         reasoning_as_content=reasoning_as_content,
+        prompt_cache=prompt_cache,
     )

@@ -157,3 +157,128 @@ class TestFinalAnswerCompletion:
         tool_call_messages = [m for m in delta if m.get("tool_calls")]
         assert len(tool_call_messages) == 1
         assert tool_call_messages[0]["content"] == "part1 part2 "
+
+
+class TestToolLoopCompactionAndOverflowRecovery:
+    """Tests for append-only cache stability, mid-turn compaction, and overflow recovery."""
+
+    def test_mid_turn_overflow_compacts_once_and_recovers(self):
+        from ankaloop.compaction import CompactionConfig, SmartCompactor
+        from ankaloop.llm import ContextOverflowError, TokenUsage
+
+        call_count = 0
+        observed_messages: list[list[dict]] = []
+
+        async def fake_call_llm(llm_client, *, messages, **_kwargs):
+            nonlocal call_count
+            call_count += 1
+            observed_messages.append([dict(m) for m in messages])
+            if call_count == 1:
+                return LLMResponse(
+                    content="Checking file",
+                    tool_calls=[{"id": "c1", "name": "unknown-tool", "arguments": "{}"}],
+                    stop_reason="tool_calls",
+                    usage=TokenUsage(input_tokens=500, output_tokens=50, total_tokens=550),
+                )
+            if call_count == 2:
+                raise ContextOverflowError(
+                    input_tokens=50_000,
+                    context_window=32_768,
+                    from_provider=True,
+                    reported_context_window=32_768,
+                )
+            return LLMResponse(
+                content="Recovered after mid-turn compaction",
+                stop_reason="stop",
+                usage=TokenUsage(input_tokens=300, output_tokens=20, total_tokens=320),
+            )
+
+        class FakeSummaryClient:
+            model = "gw/small-model"
+
+            def chat(self, **_kwargs):
+                return LLMResponse(content="<active_task>Finish</active_task>", stop_reason="stop")
+
+        agent = _make_agent([])
+        agent._call_llm = AsyncMock(side_effect=fake_call_llm)
+        agent._build_compaction_config = lambda _cfg: CompactionConfig(keep_recent_tokens=50)
+        agent._smart_compactor = lambda *args, **kwargs: SmartCompactor(*args, **kwargs)
+
+        cfg = AnkaloopConfig(servers={}, chat=ChatConfig(model="gw/small-model"))
+        with patch("ankaloop.tool_loop.get_model_context_window", return_value=32_768):
+            loop = ToolLoop(agent)
+            text, _delta = asyncio.run(
+                loop.enhanced_chat_with_tools(
+                    llm_client=FakeSummaryClient(),
+                    messages=[
+                        {"role": "system", "content": "SYS"},
+                        {"role": "user", "content": "Big history " * 600},
+                    ],
+                    tools=[],
+                    tool_registry={},
+                    stream=False,
+                    status=MagicMock(),
+                    return_message_delta=True,
+                    cfg=cfg,
+                )
+            )
+
+        assert text == "Recovered after mid-turn compaction"
+        assert call_count == 3
+        # Third call has compacted summary right after system prompt.
+        assert observed_messages[2][0] == {"role": "system", "content": "SYS"}
+        assert "Finish" in observed_messages[2][1]["content"]
+        recovered_events = [c for c in agent._emit_event.call_args_list if c.args[0] == "context.overflow_recovered"]
+        assert len(recovered_events) == 1
+
+    def test_mid_turn_overflow_does_not_loop_more_than_once(self):
+        from ankaloop.compaction import CompactionConfig, SmartCompactor
+        from ankaloop.llm import ContextOverflowError
+
+        call_count = 0
+
+        async def always_overflow_step2(llm_client, *, messages, **_kwargs):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                return LLMResponse(
+                    content="Step 1",
+                    tool_calls=[{"id": "c1", "name": "unknown-tool", "arguments": "{}"}],
+                    stop_reason="tool_calls",
+                )
+            raise ContextOverflowError(input_tokens=50_000, context_window=32_768, from_provider=True)
+
+        class FakeSummaryClient:
+            model = "gw/small-model"
+
+            def chat(self, **_kwargs):
+                return LLMResponse(content="<active_task>Compact</active_task>", stop_reason="stop")
+
+        agent = _make_agent([])
+        agent._call_llm = AsyncMock(side_effect=always_overflow_step2)
+        agent._build_compaction_config = lambda _cfg: CompactionConfig(keep_recent_tokens=50)
+        agent._smart_compactor = lambda *args, **kwargs: SmartCompactor(*args, **kwargs)
+
+        cfg = AnkaloopConfig(servers={}, chat=ChatConfig(model="gw/small-model"))
+        with (
+            patch("ankaloop.tool_loop.get_model_context_window", return_value=32_768),
+            pytest.raises(ContextOverflowError),
+        ):
+            loop = ToolLoop(agent)
+            asyncio.run(
+                loop.enhanced_chat_with_tools(
+                    llm_client=FakeSummaryClient(),
+                    messages=[
+                        {"role": "system", "content": "SYS"},
+                        {"role": "user", "content": "Huge prompt " * 600},
+                    ],
+                    tools=[],
+                    tool_registry={},
+                    stream=False,
+                    status=MagicMock(),
+                    return_message_delta=True,
+                    cfg=cfg,
+                )
+            )
+        # Call 1 (tool call) + Call 2 (overflow) + Call 3 (single retry after compact) = 3.
+        assert call_count == 3
