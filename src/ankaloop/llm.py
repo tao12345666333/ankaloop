@@ -910,10 +910,10 @@ class BaseLLMClient(ABC):
 
         Only enforces the local preflight guard when the context window comes
         from an authoritative source (explicit config, runtime calibration,
-        models.dev DB, or built-in table). Unknown gateway models using a
-        guessed fallback window are allowed through so the upstream provider
-        acts as the source of truth and triggers reactive calibration/compaction
-        if needed.
+        gateway ``/models`` discovery, or ``models.dev`` DB). Unknown models
+        using the soft default window are allowed through so the upstream
+        provider acts as the source of truth and triggers reactive calibration
+        and compaction if needed.
         """
         context_window, configured_output, authoritative = self._resolve_model_limits(model)
         if not authoritative:

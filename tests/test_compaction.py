@@ -6,6 +6,7 @@ import pytest
 
 from ankaloop.compaction import (
     COMPACT_PROMPT,
+    DEFAULT_CONTEXT_WINDOW,
     DEFAULT_OUTPUT_LIMIT,
     CompactionConfig,
     CompactionResult,
@@ -15,145 +16,86 @@ from ankaloop.compaction import (
     estimate_tokens,
     get_model_context_window,
     get_model_output_limit,
-    match_builtin_context_window,
+    resolve_model_context_window,
     resolve_model_output_limit,
 )
 
 
 class TestGetModelContextWindow:
-    """Tests for get_model_context_window function.
+    """Tests for dynamic context window resolution (config > calibrated > gateway > db > default)."""
 
-    Note: These tests are designed to be flexible since values can come
-    from either the models.dev cache or built-in fallbacks.
-    """
+    def test_database_resolves_gateway_prefixed_and_suffixed_ids(self):
+        """Gateway-prefixed and suffixed IDs resolve via the models.dev database."""
+        from ankaloop.models_db import ModelInfo, ModelsDatabase, ProviderInfo
 
-    def test_gpt5_family(self):
-        """Test GPT-5 family models have large context windows."""
-        gpt55 = get_model_context_window("gpt-5.5")
-        assert gpt55 >= 200_000
+        db = ModelsDatabase(
+            providers={
+                "openai": ProviderInfo(
+                    id="openai",
+                    name="OpenAI",
+                    models={"gpt-5.5": ModelInfo(id="gpt-5.5", name="GPT-5.5", context_window=1_050_000)},
+                ),
+                "deepseek": ProviderInfo(
+                    id="deepseek",
+                    name="DeepSeek",
+                    models={
+                        "deepseek-v4-flash": ModelInfo(
+                            id="deepseek-v4-flash",
+                            name="DeepSeek V4 Flash",
+                            context_window=1_048_576,
+                        )
+                    },
+                ),
+                "anthropic": ProviderInfo(
+                    id="anthropic",
+                    name="Anthropic",
+                    models={
+                        "claude-sonnet-5-5": ModelInfo(
+                            id="claude-sonnet-5-5",
+                            name="Claude Sonnet 5.5",
+                            context_window=1_000_000,
+                        )
+                    },
+                ),
+            }
+        )
+        with patch("ankaloop.models_db.load_models_cache", return_value=db):
+            res_openai = resolve_model_context_window("openai/gpt-5.5")
+            assert res_openai.window == 1_050_000 and res_openai.source == "database"
+            assert res_openai.is_authoritative is True
 
-        gpt52 = get_model_context_window("gpt-5.2")
-        assert gpt52 >= 200_000
-
-    def test_claude_family(self):
-        """Test Claude models have large context windows."""
-        claude = get_model_context_window("claude-sonnet-4-5")
-        assert claude >= 200_000
-
-        # Current-generation Claude models carry a 1M window.
-        claude_opus = get_model_context_window("claude-opus-5-5")
-        assert claude_opus >= 1_000_000
-
-    def test_gemini_family(self):
-        """Test Gemini models have large context windows."""
-        # Gemini 3.6 is the oldest generation the table pins.
-        gemini = get_model_context_window("gemini-3.6-flash")
-        assert gemini >= 1_000_000
-        # Anything older is left to the family heuristic, which is still 1M.
-        assert get_model_context_window("gemini-2.5-pro") >= 1_000_000
-
-    def test_partial_match_gpt55(self):
-        """Test partial matching for GPT-5.5 models."""
-        result = get_model_context_window("gpt-5.5-2026-05-13")
-        assert result >= 1_000_000
-
-    def test_gateway_prefixed_model_name(self):
-        """A group or provider prefix resolves to the same entry as the bare id."""
-        with patch("ankaloop.models_db.load_models_cache", return_value=None):
-            assert get_model_context_window("openai/gpt-5.5") == 1_050_000
             assert get_model_context_window("group/deepseek-v4-flash") == 1_048_576
-            assert get_model_context_window("my-group/gemini-3.8-flash") == 1_048_576
-            assert get_model_context_window("vendor/claude-sonnet-5-5:thinking") == 1_000_000
-            # A suffix or a different case does not break the match either.
             assert get_model_context_window("deepseek-v4-flash@group") == 1_048_576
             assert get_model_context_window("DeepSeek-V4-Flash") == 1_048_576
+            assert get_model_context_window("vendor/claude-sonnet-5-5:thinking") == 1_000_000
+            assert get_model_context_window("gpt-5.5-2026-05-13") == 1_050_000
 
-    def test_deepseek_model(self):
-        """Test DeepSeek model detection."""
-        # Current DeepSeek generation ships a 1M window.
-        assert get_model_context_window("deepseek-v4-flash") >= 1_000_000
-        # Unknown DeepSeek variants fall back to the family heuristic.
-        assert get_model_context_window("deepseek-chat") == 131_072
-
-    def test_qwen_model(self):
-        """Qwen has no curated table entry and keeps the family heuristic."""
-        # The heuristic is the family median on models.dev, so a 1M model is
-        # not sized at the old 128K floor.
-        assert get_model_context_window("qwen3.8-max") == 262_144
-
-    def test_glm_model(self):
-        """Test GLM model detection."""
-        # GLM-5.2 is the oldest generation the table pins, at a 1M window.
-        assert get_model_context_window("glm-5.2") >= 1_000_000
-        assert get_model_context_window("glm-5.3") >= 1_000_000
-        # Older GLM releases fall back to the family heuristic.
-        assert get_model_context_window("glm-4.6") >= 128_000
-
-    def test_offline_table_matches_no_cache_lookup(self):
-        """The built-in table and the offline DB lookup agree for known models."""
+    def test_unknown_or_uncached_model_returns_non_authoritative_default(self):
+        """Without config, calibration, gateway, or DB match, returns soft default."""
         with patch("ankaloop.models_db.load_models_cache", return_value=None):
-            assert get_model_context_window("gpt-5.5") == 1_050_000
-            assert get_model_context_window("claude-opus-5-5") == 1_000_000
-            assert get_model_context_window("gemini-3.8-flash") == 1_048_576
-            assert get_model_context_window("deepseek-v4-flash") == 1_048_576
-            assert get_model_context_window("glm-5.2") == 1_000_000
-            assert get_model_context_window("minimax-m3") == 1_000_000
-
-    def test_table_only_pins_the_current_generation(self):
-        """Releases older than each family's floor are left to the heuristics.
-
-        A key must not be borrowed by an older version of the same family:
-        ``claude-opus-5`` would otherwise answer ``claude-opus-4-5`` with a 1M
-        window five times larger than the real one.
-        """
-        with patch("ankaloop.models_db.load_models_cache", return_value=None):
-            assert match_builtin_context_window("claude-opus-4-5") is None
-            assert match_builtin_context_window("gemini-2.5-pro") is None
-            assert match_builtin_context_window("gpt-5.4") is None
-            assert match_builtin_context_window("glm-5.1") is None
-            assert match_builtin_context_window("qwen3.8-max") is None
-            assert match_builtin_context_window("mistral-large-4") is None
-
-            # Claude 4.x is answered by the family heuristic.
-            assert get_model_context_window("claude-opus-4-5") == 200_000
-
-    def test_non_conversational_variants_are_not_sized_as_the_family(self):
-        """TTS, image and embedding variants ship a far smaller window."""
-        with patch("ankaloop.models_db.load_models_cache", return_value=None):
-            assert get_model_context_window("gemini-2.5-flash-preview-tts") == 8_192
-            assert get_model_context_window("google/gemini-embedding-001") == 8_192
-
-    def test_table_resolves_newer_releases_of_a_pinned_family(self):
-        """Newer point releases of a pinned family inherit its window."""
-        with patch("ankaloop.models_db.load_models_cache", return_value=None):
-            assert get_model_context_window("gpt-6.1-sol") == 1_050_000
-            assert get_model_context_window("gpt-5.5-pro") == 1_050_000
-            assert get_model_context_window("claude-fable-5-1") == 1_000_000
-            assert get_model_context_window("kimi-k3.1-pro") == 1_048_576
-            assert get_model_context_window("minimax/MiniMax-M3.1-Flash") == 1_000_000
-
-    def test_unknown_model_returns_default(self):
-        """Test unknown model returns default window."""
-        result = get_model_context_window("some-unknown-model-xyz")
-        assert result == 200_000  # DEFAULT_CONTEXT_WINDOW
+            for model in ("some-unknown-model-xyz", "gpt-5.5", "deepseek-chat", "qwen3.8-max"):
+                res = resolve_model_context_window(model)
+                assert res.window == DEFAULT_CONTEXT_WINDOW
+                assert res.source == "default"
+                assert res.is_authoritative is False
 
     def test_model_config_context_window_override(self):
         """Test that model_config.context_window takes highest priority."""
         from ankaloop.config import ModelConfig
 
         mc = ModelConfig(context_window=1048576)
-        result = get_model_context_window("some-unknown-model-xyz", model_config=mc)
-        assert result == 1048576
+        res = resolve_model_context_window("some-unknown-model-xyz", model_config=mc)
+        assert res.window == 1048576
+        assert res.source == "config"
+        assert res.is_authoritative is True
 
     def test_model_config_provider_id_forwarded(self):
         """Test that model_config.provider_id is forwarded to DB lookup."""
         from ankaloop.config import ModelConfig
 
         mc = ModelConfig(provider_id="test-provider")
-        # Even with provider_id, unknown model should still return default
-        # (this test just verifies provider_id is accepted without error)
         result = get_model_context_window("some-unknown-model-xyz", model_config=mc)
-        assert result > 0
+        assert result == DEFAULT_CONTEXT_WINDOW
 
 
 class TestResolveModelOutputLimit:
@@ -311,11 +253,16 @@ class TestSmartCompactor:
         return client
 
     def test_init_calculates_thresholds(self, mock_client):
-        """Test that init calculates thresholds based on model."""
-        compactor = SmartCompactor(mock_client, model="gpt-5.5")
+        """Test that init calculates thresholds based on resolved context window."""
+        from ankaloop.config import ModelConfig
 
-        # Value may come from models.dev cache or built-in fallback (400K)
-        assert compactor.context_window >= 400_000
+        compactor = SmartCompactor(
+            mock_client,
+            model="gpt-5.5",
+            model_config=ModelConfig(context_window=1_050_000),
+        )
+
+        assert compactor.context_window == 1_050_000
         # threshold = context_window * 0.9 * 0.7
         assert compactor.threshold_tokens > compactor.context_window * 0.5
         assert compactor.threshold_tokens < compactor.context_window
@@ -324,10 +271,15 @@ class TestSmartCompactor:
 
     def test_init_with_small_model(self, mock_client):
         """Test thresholds for smaller context window."""
-        compactor = SmartCompactor(mock_client, model="deepseek-chat")
+        from ankaloop.config import ModelConfig
 
-        # Value may come from models.dev cache or built-in fallback (64K)
-        assert compactor.context_window >= 64_000
+        compactor = SmartCompactor(
+            mock_client,
+            model="deepseek-chat",
+            model_config=ModelConfig(context_window=64_000),
+        )
+
+        assert compactor.context_window == 64_000
         assert compactor.threshold_tokens < compactor.context_window
         assert compactor.target_tokens < compactor.threshold_tokens
 
@@ -368,7 +320,13 @@ class TestSmartCompactor:
 
     def test_get_token_usage(self, mock_client):
         """Test get_token_usage returns correct structure."""
-        compactor = SmartCompactor(mock_client, model="gpt-5.5")
+        from ankaloop.config import ModelConfig
+
+        compactor = SmartCompactor(
+            mock_client,
+            model="gpt-5.5",
+            model_config=ModelConfig(context_window=1_050_000),
+        )
 
         messages = [{"role": "user", "content": "Hello world"}]
         usage = compactor.get_token_usage(messages)
@@ -381,7 +339,7 @@ class TestSmartCompactor:
         assert "should_compact" in usage
         assert "headroom_tokens" in usage
 
-        assert usage["context_window"] >= 400_000
+        assert usage["context_window"] == 1_050_000
         assert isinstance(usage["usage_ratio"], float)
 
     def test_compact_empty_messages(self, mock_client):
@@ -592,9 +550,15 @@ class TestRuntimeCalibrationAndCJKAndIncrementalCompaction:
         assert compactor.effective_threshold_tokens(has_api_usage=True) == 180_000
         assert compactor.effective_threshold_tokens(has_api_usage=False) == int(200_000 * 0.9 * 0.7)
 
+        from ankaloop.config import ModelConfig
+
         capped_cfg = CompactionConfig(reserve_tokens=20_000, soft_threshold_tokens=150_000)
-        with patch("ankaloop.models_db.load_models_cache", return_value=None):
-            capped = SmartCompactor(client, model="gpt-5.5", config=capped_cfg)
+        capped = SmartCompactor(
+            client,
+            model="gpt-5.5",
+            model_config=ModelConfig(context_window=1_050_000),
+            config=capped_cfg,
+        )
         assert capped.effective_threshold_tokens(has_api_usage=True) == 150_000
         assert capped.effective_threshold_tokens(has_api_usage=False) == 150_000
 

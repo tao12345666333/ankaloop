@@ -15,10 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     declared `context_window`/`context_length`/`max_output_tokens`, while `models_db` strips
     multi-segment gateway routing prefixes, cloud prefixes (`us.anthropic.*`), and variant/date
     suffixes (`:thinking`, `@20250514`, `-v1:0`) with version-boundary and non-chat guards.
-  - **Authoritative resolution & runtime calibration**: Context window resolution tracks its source
-    (`config > calibrated > gateway > database > builtin > heuristic > default`). Unknown or guessed
-    models are no longer blocked by local preflight checks, auto-selected `max_tokens` is clamped to
-    remaining headroom, and provider overflow errors automatically calibrate the runtime window.
+  - **Authoritative resolution, runtime calibration & removal of hardcoded model tables**: Context
+    window resolution tracks its source (`config > calibrated > gateway > database > default`) and
+    removes the hardcoded `MODEL_CONTEXT_WINDOWS` table and string-based family heuristics. Unknown
+    models fall back to the soft `DEFAULT_CONTEXT_WINDOW` without being blocked by local preflight
+    checks, auto-selected `max_tokens` is clamped to remaining headroom, and provider overflow
+    errors automatically calibrate the runtime window.
   - **Provider overflow detection & single-attempt recovery**: `classify_provider_error` recognizes
     overflow errors across major providers/gateways (including HTTP 413 and silent overflows,
     excluding TPM/rate-limit errors). Both `TurnService` and `ToolLoop` recover with at most one

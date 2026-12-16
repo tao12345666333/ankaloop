@@ -42,7 +42,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import threading
 from dataclasses import dataclass
 from enum import Enum
@@ -54,7 +53,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-ContextWindowSource = Literal["config", "calibrated", "gateway", "database", "builtin", "heuristic", "default"]
+ContextWindowSource = Literal["config", "calibrated", "gateway", "database", "default"]
 
 _SUMMARY_TRUNCATING_STOP_REASONS = frozenset(
     {"length", "max_tokens", "max_output_tokens", "incomplete", "model_context_window_exceeded"}
@@ -76,7 +75,7 @@ class ContextWindowResolution:
     @property
     def is_authoritative(self) -> bool:
         """True when the window comes from an explicit or verified source."""
-        return self.source in {"config", "calibrated", "gateway", "database", "builtin"}
+        return self.source in {"config", "calibrated", "gateway", "database"}
 
 
 class CompactionError(RuntimeError):
@@ -184,66 +183,10 @@ def clear_gateway_model_metadata() -> None:
         _GATEWAY_MODEL_METADATA.clear()
 
 
-# Model context window sizes (in tokens) - Built-in fallback models.
-#
-# Used when the models.dev cache is unavailable (offline first run, failed
-# fetch, `models_db` import error). Values mirror models.dev so an offline
-# lookup resolves to the same window as an online one; a per-model
-# ``model_config.context_window`` override remains the escape hatch for
-# gateways that serve a narrower window than the upstream API.
-#
-# Only the current generation of each family is listed, from the oldest
-# release still worth answering for: GPT-5.5+, Claude 5+, Gemini 3.6+,
-# GLM-5.2+, DeepSeek-V4+, MiniMax-M3+ and Kimi-K3+. Older models, and
-# families without a curated entry (Grok, Mistral, Qwen), are left to the
-# cache and the heuristics below instead of being pinned to a stale number.
-#
-# Keys are matched as lowercase substrings, so provider prefixes
-# ("openai/gpt-5.5") and dated snapshots ("gpt-5.5-2026-05-13") resolve too.
-# Longer keys are tried first, which keeps "gpt-5.5-pro" from being answered
-# by "gpt-5.5".
-MODEL_CONTEXT_WINDOWS: dict[str, int] = {
-    # OpenAI. Every GPT-5.5+ model ships a 1.05M window, including the GPT-6
-    # generation; "gpt-5.5" also covers "gpt-5.5-pro" and dated snapshots.
-    "gpt-5.5": 1_050_000,
-    "gpt-5.6": 1_050_000,
-    "gpt-6": 1_050_000,
-    # Anthropic. Claude 4.x stays out of the table; the heuristic answers it.
-    "claude-opus-5": 1_000_000,
-    "claude-sonnet-5": 1_000_000,
-    "claude-haiku-5": 1_000_000,
-    "claude-fable-5": 1_000_000,
-    "claude-mythos-5": 1_000_000,
-    # Google. Gemini 3.6 is the oldest generation listed; every later release
-    # (3.7, 3.8, 4.x) keeps the 1M window.
-    "gemini-3.6": 1_048_576,
-    "gemini-3.7": 1_048_576,
-    "gemini-3.8": 1_048_576,
-    "gemini-4": 1_048_576,
-    # DeepSeek. V4 and its flash/pro variants share a 1M window.
-    "deepseek-v4": 1_048_576,
-    # ZAI/GLM. GLM-5.2 widened the window to 1M and later releases kept it.
-    "glm-5.2": 1_000_000,
-    "glm-5.3": 1_000_000,
-    # Moonshot/Kimi.
-    "kimi-k3": 1_048_576,
-    # MiniMax. M3 and later (M3.1, ...) moved to 1M.
-    "minimax-m3": 1_000_000,
-}
-
-# Longest key first so a specific entry always wins over a shorter prefix
-# ("gpt-5.5-pro" before "gpt-5.5", "glm-5.2" before "glm-5").
-_MODEL_KEYS_BY_LENGTH: tuple[str, ...] = tuple(sorted(MODEL_CONTEXT_WINDOWS, key=len, reverse=True))
-
-# Substrings that mark a non-conversational variant of a family (embeddings,
-# text-to-speech, image generation). See the heuristic in
-# :func:`get_model_context_window`.
-_NON_CONVERSATIONAL_MARKERS = ("embedding", "tts", "-image", "-imagine", "-vision-ocr")
-
-# First version segment of a key ("claude-opus-5" -> 5, "gemini-3.6" -> 3).
-_VERSION_SEGMENT = re.compile(r"\d+")
-
-# Default context window for unknown models
+# Soft default context window used when neither config, runtime calibration,
+# gateway `/models`, nor the cached models.dev database knows the model.
+# Marked non-authoritative so local preflight never blocks unknown models;
+# if the real window is smaller, reactive overflow recovery calibrates it.
 DEFAULT_CONTEXT_WINDOW = 200_000
 # Fallback output-token limit for unknown models. 32K matches the current
 # model landscape (models.dev: ~80% of models allow >=32K output, median 128K);
@@ -251,35 +194,6 @@ DEFAULT_CONTEXT_WINDOW = 200_000
 # that unknown models send no explicit cap. Single source of truth; models_db
 # re-exports it.
 DEFAULT_OUTPUT_LIMIT = 32768
-
-
-def match_builtin_context_window(model: str) -> int | None:
-    """Resolve a context window from the built-in table, or ``None``.
-
-    A key answers a model id only when the model carries the same version
-    segment the key does, so the current-generation entries cannot be
-    borrowed by an older release: ``claude-opus-5`` answers
-    ``anthropic/claude-opus-5-5`` but not ``claude-opus-4-5``, and ``gemini-4``
-    answers ``gemini-4-argon`` but not ``gemini-2.5-pro``. Any prefix is
-    allowed, so a gateway-style id such as ``group/deepseek-v4-flash``
-    resolves.
-
-    Unlike :func:`get_model_context_window` this never falls back to a family
-    heuristic or the default, so callers can tell "the table knows this model"
-    apart from "nothing matched".
-    """
-    model_lower = model.lower()
-    for known_model in _MODEL_KEYS_BY_LENGTH:
-        position = model_lower.find(known_model)
-        if position < 0:
-            continue
-        key_version = _VERSION_SEGMENT.search(known_model)
-        if key_version is None:
-            return MODEL_CONTEXT_WINDOWS[known_model]
-        after_key = _VERSION_SEGMENT.match(model_lower, position + len(known_model))
-        if after_key is None or after_key.group() == key_version.group():
-            return MODEL_CONTEXT_WINDOWS[known_model]
-    return None
 
 
 class CompactionStrategy(Enum):
@@ -487,10 +401,9 @@ def resolve_model_context_window(
     Sources checked in priority order:
     1. User-provided ``model_config.context_window`` override (``"config"``)
     2. Runtime-calibrated limit learned from provider overflow (``"calibrated"``)
-    3. Cached models.dev database with gateway ID normalization (``"database"``)
-    4. Built-in ``MODEL_CONTEXT_WINDOWS`` table (``"builtin"``)
-    5. Pattern-based family heuristics (``"heuristic"``)
-    6. Conservative default fallback (``"default"``)
+    3. Gateway ``/models`` metadata for ``base_url`` (``"gateway"``)
+    4. Cached models.dev database with gateway ID normalization (``"database"``)
+    5. Soft default fallback ``DEFAULT_CONTEXT_WINDOW`` (``"default"``)
     """
     if model_config and model_config.context_window:
         return ContextWindowResolution(model_config.context_window, "config")
@@ -519,33 +432,6 @@ def resolve_model_context_window(
         pass
     except Exception as e:
         logger.debug(f"Failed to get context window from database: {e}")
-
-    builtin = match_builtin_context_window(model)
-    if builtin is not None:
-        return ContextWindowResolution(builtin, "builtin")
-
-    model_lower = model.lower()
-    if any(marker in model_lower for marker in _NON_CONVERSATIONAL_MARKERS):
-        return ContextWindowResolution(8_192, "heuristic")
-
-    for family, window in (
-        ("gpt-6", 1_050_000),
-        ("gemini", 1_048_576),
-        ("gpt-5", 400_000),
-        ("gpt-4", 128_000),
-        ("claude", 200_000),
-        ("grok", 500_000),
-        ("kimi", 262_144),
-        ("minimax", 204_800),
-        ("deepseek", 131_072),
-        ("glm", 200_000),
-        ("qwen", 262_144),
-        ("llama", 128_000),
-        ("mistral", 262_144),
-        ("mixtral", 262_144),
-    ):
-        if family in model_lower:
-            return ContextWindowResolution(window, "heuristic")
 
     logger.debug(f"Unknown model '{model}', using default context window of {DEFAULT_CONTEXT_WINDOW}")
     return ContextWindowResolution(DEFAULT_CONTEXT_WINDOW, "default")

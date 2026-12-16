@@ -15,12 +15,10 @@ from typing import Any
 import httpx
 
 # Re-exported so existing ``models_db.*`` consumers keep working; compaction
-# owns the single definitions of the offline context-window table and defaults.
+# owns the single definitions of the fallback context/output defaults.
 from .compaction import (
     DEFAULT_CONTEXT_WINDOW,
     DEFAULT_OUTPUT_LIMIT,
-    MODEL_CONTEXT_WINDOWS,
-    match_builtin_context_window,
 )
 from .constants import CONFIG_DIR
 from .user_agent import default_headers
@@ -539,12 +537,6 @@ def delete_models_cache() -> bool:
     return False
 
 
-# Built-in fallback models (used when no cache is available). Alias of the
-# single source of truth in ``compaction`` so the offline table cannot drift
-# from the one used to size compaction thresholds.
-BUILTIN_MODELS: dict[str, int] = MODEL_CONTEXT_WINDOWS
-
-
 def lookup_context_window_from_database(
     model_name: str,
     provider_id: str | None = None,
@@ -574,7 +566,7 @@ def get_context_window_from_database(
     model_name: str,
     provider_id: str | None = None,
 ) -> int:
-    """Get context window for a model, checking database and fallbacks.
+    """Get context window for a model from the cached database or default fallback.
 
     Args:
         model_name: Model name or ID
@@ -587,13 +579,6 @@ def get_context_window_from_database(
     if db_window is not None:
         return db_window
 
-    # Built-in table (substring matching handles provider prefixes and dated
-    # snapshots such as "openai/gpt-5.5-2026-05-13").
-    builtin = match_builtin_context_window(model_name)
-    if builtin is not None:
-        return builtin
-
-    # Default
     logger.debug(f"Unknown model '{model_name}', using default context window")
     return DEFAULT_CONTEXT_WINDOW
 

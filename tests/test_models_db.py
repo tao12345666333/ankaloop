@@ -8,7 +8,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from ankaloop.models_db import (
-    BUILTIN_MODELS,
     DEFAULT_CONTEXT_WINDOW,
     DEFAULT_OUTPUT_LIMIT,
     ModelInfo,
@@ -141,48 +140,14 @@ class TestModelsDatabase:
         assert restored.providers["test"].models["test-model"].context_window == 100000
 
 
-class TestBuiltinModels:
-    """Tests for built-in model fallbacks."""
-
-    def test_builtin_models_exist(self):
-        """Test that built-in models are defined."""
-        # Check that some models are defined (specific models may change)
-        assert len(BUILTIN_MODELS) > 0
-        # Every family with a curated entry is represented. Grok, Qwen and
-        # Mistral are deliberately absent and fall back to the heuristics.
-        families = ["gpt", "claude", "gemini", "deepseek", "glm", "kimi", "minimax"]
-        missing = [family for family in families if not any(family in m for m in BUILTIN_MODELS)]
-        assert not missing, f"missing families in the offline table: {missing}"
-
-    def test_builtin_models_shares_the_compaction_table(self):
-        """The offline table is the same object compaction thresholds use."""
-        from ankaloop.compaction import MODEL_CONTEXT_WINDOWS
-
-        assert BUILTIN_MODELS is MODEL_CONTEXT_WINDOWS
-
-    def test_builtin_values_reasonable(self):
-        """Test that built-in values are reasonable."""
-        for model, ctx in BUILTIN_MODELS.items():
-            assert ctx >= 8_000, f"{model} context too small"
-            assert ctx <= 2_000_000, f"{model} context too large"
-
-
 class TestGetContextWindowFromDatabase:
     """Tests for get_context_window_from_database function."""
 
-    def test_returns_builtin_when_no_cache(self):
-        """Test fallback to built-in values."""
+    def test_returns_default_when_no_cache(self):
+        """Test fallback to DEFAULT_CONTEXT_WINDOW when no models.dev cache exists."""
         with patch("ankaloop.models_db.load_models_cache", return_value=None):
-            # Use a model from BUILTIN_MODELS
-            first_model = next(iter(BUILTIN_MODELS.keys()))
-            result = get_context_window_from_database(first_model)
-            assert result == BUILTIN_MODELS[first_model]
-
-    def test_returns_default_for_unknown(self):
-        """Test default for unknown models."""
-        with patch("ankaloop.models_db.load_models_cache", return_value=None):
-            result = get_context_window_from_database("unknown-model-xyz")
-            assert result == DEFAULT_CONTEXT_WINDOW
+            assert get_context_window_from_database("gpt-5.5") == DEFAULT_CONTEXT_WINDOW
+            assert get_context_window_from_database("unknown-model-xyz") == DEFAULT_CONTEXT_WINDOW
 
     def test_uses_database_when_available(self):
         """Test using database values."""
