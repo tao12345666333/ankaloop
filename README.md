@@ -196,6 +196,11 @@ reasoning_as_content = false
 # inflates prompt tokens. Enable (usually per provider profile) only for providers
 # that reject requests lacking it.
 requires_reasoning_echo = false
+# Prompt cache policy: "auto" | "off" | "short" | "long" (can also be set per
+# provider profile). "auto" injects Anthropic ephemeral cache breakpoints and sends
+# OpenAI prompt_cache_key on official OpenAI endpoints; "long" requests 1h TTL
+# where supported.
+prompt_cache = "auto"
 tool_loop_limit = 300
 bash_tool_limit = 100
 default_max_lines = 400
@@ -209,6 +214,16 @@ default_agent = "coder"
 progressive_tools = true
 progressive_skills = true
 response_ratio = 0.30
+# Keep system prompt and exposed tool list stable within each compaction
+# checkpoint generation so provider KV caches stay warm across turns.
+freeze_prompt_prefix = true
+# Headroom reserved below the model's context window before auto-compaction runs.
+compact_reserve_tokens = 20000
+# Token budget of recent turns/messages preserved verbatim after compaction.
+compact_keep_recent_tokens = 20000
+# Optional absolute working-window cap (tokens); when set, auto-compaction
+# triggers at min(cap, context_window - compact_reserve_tokens).
+# auto_compact_threshold_tokens = 120000
 ```
 
 </details>
