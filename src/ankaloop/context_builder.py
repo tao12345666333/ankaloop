@@ -90,6 +90,7 @@ class ContextBuilder:
             model_name=model_name,
             model_config=cfg.chat.model_config if cfg.chat else None,
             context_config=context_cfg,
+            base_url=cfg.chat.base_url if cfg.chat else None,
         )
 
         # Note: MCP tools info will be loaded asynchronously during execution
@@ -275,6 +276,7 @@ class ContextBuilder:
             model_name=model_name,
             model_config=cfg.chat.model_config if cfg.chat else None,
             context_config=context_cfg,
+            base_url=cfg.chat.base_url if cfg.chat else None,
         )
         remaining = budget.skills
 
@@ -403,6 +405,7 @@ class ContextBuilder:
             model_name=self._agent._resolve_model_name(cfg),
             model_config=cfg.chat.model_config if cfg.chat else None,
             context_config=context_cfg,
+            base_url=cfg.chat.base_url if cfg.chat else None,
         )
         usage_snapshot = ToolUsageTracker.from_history(self._agent.tool_calls_history)
         pinned_tools = self._agent._pinned_tool_names if context_cfg.freeze_prompt_prefix else None

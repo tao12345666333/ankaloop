@@ -282,3 +282,44 @@ class TestToolLoopCompactionAndOverflowRecovery:
             )
         # Call 1 (tool call) + Call 2 (overflow) + Call 3 (single retry after compact) = 3.
         assert call_count == 3
+
+    def test_requires_reasoning_echo_backfills_compacted_assistant_messages(self):
+        """Compacted summary checkpoints lack reasoning_content and must be backfilled for strict models."""
+        seen_messages: list[list[dict]] = []
+
+        async def capture_call(_client, *, messages, **_kwargs):
+            seen_messages.append(messages)
+            return LLMResponse(content="Decision A was MIG-4041.", stop_reason="stop")
+
+        agent = _make_agent([])
+        agent._call_llm = AsyncMock(side_effect=capture_call)
+
+        compacted_input = [
+            {"role": "system", "content": "SYS"},
+            {"role": "assistant", "content": "[Previous conversation summary]\nDecision A: MIG-4041."},
+            {"role": "user", "content": "What was Decision A?"},
+        ]
+        cfg = AnkaloopConfig(
+            servers={},
+            chat=ChatConfig(model="group/beam-all", requires_reasoning_echo=True),
+        )
+        loop = ToolLoop(agent)
+        reply, _ = asyncio.run(
+            loop.enhanced_chat_with_tools(
+                llm_client=MagicMock(model="group/beam-all"),
+                messages=compacted_input,
+                tools=[],
+                tool_registry={},
+                stream=False,
+                status=MagicMock(),
+                return_message_delta=True,
+                cfg=cfg,
+            )
+        )
+        assert "MIG-4041" in reply
+        assert len(seen_messages) == 1
+        sent_summary = seen_messages[0][1]
+        assert sent_summary["role"] == "assistant"
+        assert sent_summary.get("reasoning_content")
+        # Original persisted checkpoint dict is not mutated in place.
+        assert "reasoning_content" not in compacted_input[1]

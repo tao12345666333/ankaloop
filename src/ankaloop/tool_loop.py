@@ -248,7 +248,12 @@ class ToolLoop:
                 model_config=model_config,
                 base_url=base_url,
             )
-            window = get_model_context_window(model, model_config=model_config)
+            window = get_model_context_window(
+                model,
+                provider_id=provider_id,
+                model_config=model_config,
+                base_url=base_url,
+            )
             if window != resolution.window:
                 return window, True
             return resolution.window, resolution.is_authoritative
@@ -363,6 +368,26 @@ class ToolLoop:
 
             estimated_input_tokens = estimate_request_tokens(messages, tools)
 
+            def _prepare_outbound_messages(
+                request_messages: list[dict[str, Any]],
+            ) -> list[dict[str, Any]]:
+                if not reasoning_echo:
+                    return request_messages
+                prepared: list[dict[str, Any]] = []
+                for msg in request_messages:
+                    if msg.get("role") == "assistant" and not str(msg.get("reasoning_content") or "").strip():
+                        patched = dict(msg)
+                        content_str = str(msg.get("content") or "")
+                        patched["reasoning_content"] = (
+                            "[Compacted summary of earlier conversation turns.]"
+                            if content_str.startswith("[Previous ")
+                            else "[Earlier assistant response.]"
+                        )
+                        prepared.append(patched)
+                    else:
+                        prepared.append(msg)
+                return prepared
+
             async def _invoke_llm(
                 request_messages: list[dict[str, Any]],
                 *,
@@ -371,7 +396,7 @@ class ToolLoop:
             ) -> Any:
                 return await self._agent._call_llm(
                     llm_client,
-                    messages=request_messages,
+                    messages=_prepare_outbound_messages(request_messages),
                     tools=tools,
                     stream_callback=s_cb,
                     reasoning_callback=r_cb,

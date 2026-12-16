@@ -1958,3 +1958,34 @@ class TestOverflowClassificationAndPromptCacheControls:
             )
             gateway_opt_in.chat([{"role": "user", "content": "hi"}], prompt_cache_key="sess-1")
             assert calls[-1]["prompt_cache_key"] == "sess-1"
+
+    def test_resolve_model_limits_preserves_gateway_discovered_window(self):
+        """BaseLLMClient must pass base_url so gateway /models windows are not clobbered by default 200K."""
+        from ankaloop.compaction import (
+            clear_gateway_model_metadata,
+            register_gateway_model_metadata,
+        )
+
+        clear_gateway_model_metadata()
+        try:
+            register_gateway_model_metadata(
+                "https://gw.example.com/v1",
+                "group/beam-all",
+                context_window=1_000_000,
+                output_limit=128_000,
+            )
+            with (
+                patch("ankaloop.models_db.load_models_cache", return_value=None),
+                patch("any_llm.AnyLLM.create", return_value=SimpleNamespace()),
+            ):
+                client = OpenAIClient(
+                    base_url="https://gw.example.com/v1",
+                    api_key="test-key",
+                    model="group/beam-all",
+                )
+                window, output_limit, authoritative = client._resolve_model_limits("group/beam-all")
+                assert window == 1_000_000
+                assert output_limit == 128_000
+                assert authoritative is True
+        finally:
+            clear_gateway_model_metadata()

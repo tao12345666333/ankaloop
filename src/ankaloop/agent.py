@@ -758,11 +758,17 @@ class Agent:
         model_name: str | None = None,
         model_config: ModelConfig | None = None,
         context_config: ContextConfig | None = None,
+        base_url: str | None = None,
     ) -> ContextBudget:
         """Calculate context budget for current request."""
         context_cfg = context_config or self._resolve_context_config()
         model = model_name or self._resolve_model_name()
-        manager = ContextBudgetManager(model=model, config=context_cfg, model_config=model_config)
+        manager = ContextBudgetManager(
+            model=model,
+            config=context_cfg,
+            model_config=model_config,
+            base_url=base_url,
+        )
         return manager.calculate_budget(conversation_tokens)
 
     def _trim_to_token_budget(self, text: str, token_budget: int) -> str:

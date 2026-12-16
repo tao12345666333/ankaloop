@@ -752,6 +752,7 @@ class BaseLLMClient(ABC):
                 model,
                 provider_id=provider_id,
                 model_config=model_config,
+                base_url=base_url,
             )
             # If get_model_context_window was patched (e.g. in tests) or returned
             # a value distinct from resolution, treat it as authoritative.
@@ -761,6 +762,7 @@ class BaseLLMClient(ABC):
                 model,
                 provider_id=provider_id,
                 model_config=model_config,
+                base_url=base_url,
             )
             limits = (effective_window, configured_output, authoritative)
             limit_cache[model] = limits
