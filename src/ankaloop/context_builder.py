@@ -90,6 +90,7 @@ class ContextBuilder:
             model_name=model_name,
             model_config=cfg.chat.model_config if cfg.chat else None,
             context_config=context_cfg,
+            base_url=cfg.chat.base_url if cfg.chat else None,
         )
 
         # Note: MCP tools info will be loaded asynchronously during execution
@@ -188,6 +189,136 @@ class ContextBuilder:
 
         return combined_prompt
 
+    def get_turn_system_prompt(
+        self,
+        work_dir: Path | None = None,
+        user_input: str = "",
+        *,
+        conversation_tokens: int,
+        checkpoint_generation: int = 0,
+        cfg: AnkaloopConfig | None = None,
+    ) -> tuple[str, str | None]:
+        """Return ``(system_prompt, dynamic_skill_context)`` for a live turn.
+
+        When ``context.freeze_prompt_prefix`` is enabled (the default), the
+        system prompt is rendered once per ``(checkpoint_generation, work_dir,
+        model)`` using a fixed budget so the prompt prefix stays byte-identical
+        across turns and preserves provider prompt caches. Newly relevant or
+        activated skills are returned as ``dynamic_skill_context`` to append
+        at the tail of the turn instead of mutating ``messages[0]``.
+        """
+        cfg = cfg or self._agent._resolve_turn_config()
+        context_cfg = cfg.context or ContextConfig()
+        if not context_cfg.freeze_prompt_prefix:
+            return (
+                self._agent._get_system_prompt(
+                    work_dir,
+                    user_input=user_input,
+                    conversation_tokens=conversation_tokens,
+                    cfg=cfg,
+                ),
+                None,
+            )
+
+        resolved_work_dir = work_dir.resolve() if work_dir else Path.cwd()
+        model_name = self._agent._resolve_model_name(cfg)
+        freeze_key = (checkpoint_generation, str(resolved_work_dir), model_name)
+
+        if self._agent._frozen_prefix_key != freeze_key or not self._agent._frozen_system_prompt:
+            # Render once at conversation_tokens=0 and empty user_input so the
+            # static system prompt prefix (base + persona + rules + skills
+            # catalog + frozen memory) never shifts as conversation grows.
+            frozen = self._agent._get_system_prompt(
+                work_dir,
+                user_input="",
+                conversation_tokens=0,
+                cfg=cfg,
+            )
+            self._agent._frozen_prefix_key = freeze_key
+            self._agent._frozen_system_prompt = frozen
+            self._agent._injected_skill_names = set()
+
+        dynamic_skill_context = self._collect_dynamic_skill_addendum(
+            resolved_work_dir=resolved_work_dir,
+            user_input=user_input,
+            context_cfg=context_cfg,
+            model_name=model_name,
+            cfg=cfg,
+        )
+        return self._agent._frozen_system_prompt, dynamic_skill_context
+
+    def _collect_dynamic_skill_addendum(
+        self,
+        *,
+        resolved_work_dir: Path,
+        user_input: str,
+        context_cfg: ContextConfig,
+        model_name: str,
+        cfg: AnkaloopConfig,
+    ) -> str | None:
+        """Build an append-only addendum for skills newly matched/activated this turn."""
+        if not context_cfg.progressive_skills or not user_input.strip():
+            return None
+        skill_manager = self._agent._skill_manager()
+        if not skill_manager.get_all_skills():
+            skill_manager.discover_skills(resolved_work_dir)
+        skills = skill_manager.get_skills()
+        if not skills:
+            return None
+
+        active_names = {s.name for s in skill_manager.get_active_skills()}
+        already_injected = self._agent._injected_skill_names
+        skill_by_name = {s.name: s for s in skills}
+        addendum_parts: list[str] = []
+
+        budget = self._agent._calculate_context_budget(
+            0,
+            model_name=model_name,
+            model_config=cfg.chat.model_config if cfg.chat else None,
+            context_config=context_cfg,
+            base_url=cfg.chat.base_url if cfg.chat else None,
+        )
+        remaining = budget.skills
+
+        for name in sorted(active_names):
+            if name in already_injected:
+                continue
+            skill = skill_by_name.get(name)
+            if not skill:
+                continue
+            rendered = self._agent._progressive_skill_view._render_full(skill)
+            cost = estimate_text_tokens(rendered)
+            if cost <= remaining:
+                addendum_parts.append(rendered)
+                remaining -= cost
+                already_injected.add(name)
+
+        scored: list[tuple[Any, float]] = []
+        for skill in skills:
+            if skill.name in active_names or skill.name in already_injected or not skill.auto_trigger:
+                continue
+            score = self._agent._relevance_scorer.score_skill(
+                skill_name=skill.name,
+                skill_description=skill.description,
+                user_input=user_input,
+                active_skills=active_names,
+            )
+            if score >= context_cfg.skill_relevance_threshold:
+                scored.append((skill, score))
+
+        scored.sort(key=lambda item: (-item[1], item[0].name))
+        for skill, _score in scored:
+            rendered = self._agent._progressive_skill_view._render_overview(skill)
+            cost = estimate_text_tokens(rendered)
+            if cost <= remaining:
+                addendum_parts.append(rendered)
+                remaining -= cost
+                already_injected.add(skill.name)
+
+        if not addendum_parts:
+            return None
+        return "<relevant_skills>\n" + "\n\n".join(addendum_parts) + "\n</relevant_skills>"
+
     async def build_tools_and_registry(
         self,
         user_input: str = "",
@@ -268,14 +399,16 @@ class ContextBuilder:
         if not context_cfg.progressive_tools:
             return tools, registry
 
-        conversation_tokens = estimate_tokens(conversation)
+        conversation_tokens = 0 if context_cfg.freeze_prompt_prefix else estimate_tokens(conversation)
         budget = self._agent._calculate_context_budget(
             conversation_tokens,
             model_name=self._agent._resolve_model_name(cfg),
             model_config=cfg.chat.model_config if cfg.chat else None,
             context_config=context_cfg,
+            base_url=cfg.chat.base_url if cfg.chat else None,
         )
         usage_snapshot = ToolUsageTracker.from_history(self._agent.tool_calls_history)
+        pinned_tools = self._agent._pinned_tool_names if context_cfg.freeze_prompt_prefix else None
 
         selection = self._agent._progressive_tool_view.select_tools(
             tools=tools,
@@ -285,12 +418,16 @@ class ContextBuilder:
             budget_tokens=budget.tools,
             relevance_threshold=context_cfg.tool_relevance_threshold,
             tier_overrides=context_cfg.tool_tiers,
+            pinned_tools=pinned_tools,
+            freeze_existing=context_cfg.freeze_prompt_prefix,
         )
 
         selected_tools = selection.selected_tools
         selected_names = {
             tool.get("function", {}).get("name", "") for tool in selected_tools if tool.get("function", {}).get("name")
         }
+        if context_cfg.freeze_prompt_prefix:
+            self._agent._pinned_tool_names.update(selected_names)
         filtered_registry = {name: ref for name, ref in registry.items() if name in selected_names}
 
         self._agent._emit_event(

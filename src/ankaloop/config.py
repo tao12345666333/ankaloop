@@ -89,6 +89,9 @@ class ChatProviderConfig:
     # rejects the request with HTTP 400 when an earlier assistant message lacks
     # it); elsewhere the replayed reasoning is ignored and only costs tokens.
     requires_reasoning_echo: bool | None = None
+    # Explicit prompt cache policy: "auto" (provider defaults), "off", "short"
+    # (5m ephemeral / prompt_cache_key), or "long" (1h ephemeral where supported).
+    prompt_cache: str | None = None
 
 
 @dataclass
@@ -120,6 +123,10 @@ class ChatConfig:
     # only inflates prompt tokens. Enable only for providers that reject
     # requests lacking it (e.g. Reflection); usually set per provider profile.
     requires_reasoning_echo: bool = False
+
+    # Explicit prompt cache policy: "auto" (Anthropic ephemeral breakpoints +
+    # OpenAI prompt_cache_key), "off", "short", or "long" (1h Anthropic TTL).
+    prompt_cache: str = "auto"
 
     # Provider reliability policy. Retries are only attempted for transient
     # failures and never after a streaming response emitted content.
@@ -177,6 +184,17 @@ class ContextConfig:
 
     tool_relevance_threshold: float = 0.12
     skill_relevance_threshold: float = 0.25
+
+    # Keep system prompt and exposed tool list stable within each compaction
+    # checkpoint generation so provider prompt caches stay warm across turns.
+    freeze_prompt_prefix: bool = True
+    # Optional absolute working-window cap (tokens) for auto-compaction.
+    # When set, compaction triggers at min(cap, context_window - reserve).
+    auto_compact_threshold_tokens: int | None = None
+    # Headroom reserved below context_window for output + safety buffer.
+    compact_reserve_tokens: int = 20_000
+    # Token budget of recent turns/messages preserved after compaction.
+    compact_keep_recent_tokens: int = 20_000
 
     tool_tiers: dict[str, str] = field(default_factory=dict)
 
@@ -457,6 +475,7 @@ def _decode_chat_provider(raw: Mapping[str, object]) -> ChatProviderConfig:
     auth_header = raw.get("auth_header")
     reasoning_effort = raw.get("reasoning_effort")
     requires_reasoning_echo = raw.get("requires_reasoning_echo")
+    prompt_cache = raw.get("prompt_cache")
     raw_model_config = raw.get("model_config")
     model_config = _decode_model_config(raw_model_config) if isinstance(raw_model_config, dict) else None
     raw_extra_headers = raw.get("extra_headers")
@@ -482,6 +501,7 @@ def _decode_chat_provider(raw: Mapping[str, object]) -> ChatProviderConfig:
         auth_header=str(auth_header) if auth_header is not None else None,
         reasoning_effort=str(reasoning_effort) if reasoning_effort is not None else None,
         requires_reasoning_echo=(bool(requires_reasoning_echo) if requires_reasoning_echo is not None else None),
+        prompt_cache=str(prompt_cache) if prompt_cache is not None else None,
     )
 
 
@@ -521,6 +541,8 @@ def _apply_active_provider(chat: ChatConfig) -> ChatConfig:
         chat.reasoning_effort = provider.reasoning_effort
     if provider.requires_reasoning_echo is not None:
         chat.requires_reasoning_echo = provider.requires_reasoning_echo
+    if provider.prompt_cache is not None:
+        chat.prompt_cache = provider.prompt_cache
     return chat
 
 
@@ -541,6 +563,7 @@ def _decode_chat(raw: Mapping[str, object] | None) -> ChatConfig | None:
     reasoning_effort = raw.get("reasoning_effort")
     reasoning_as_content = raw.get("reasoning_as_content", False)
     requires_reasoning_echo = raw.get("requires_reasoning_echo", False)
+    prompt_cache = raw.get("prompt_cache", "auto")
     tool_loop_limit = raw.get("tool_loop_limit")
     bash_tool_limit = raw.get("bash_tool_limit")
     default_max_lines = raw.get("default_max_lines")
@@ -604,6 +627,7 @@ def _decode_chat(raw: Mapping[str, object] | None) -> ChatConfig | None:
         reasoning_effort=str(reasoning_effort) if reasoning_effort is not None else None,
         reasoning_as_content=bool(reasoning_as_content),
         requires_reasoning_echo=bool(requires_reasoning_echo),
+        prompt_cache=str(prompt_cache) if prompt_cache is not None else "auto",
     )
     return _apply_active_provider(chat)
 
@@ -614,6 +638,7 @@ def _decode_context(raw: Mapping[str, object] | None) -> ContextConfig | None:
 
     tool_tiers_raw = raw.get("tool_tiers")
     tool_tiers = {str(k): str(v) for k, v in tool_tiers_raw.items()} if isinstance(tool_tiers_raw, dict) else {}
+    auto_compact_raw = raw.get("auto_compact_threshold_tokens")
 
     return ContextConfig(
         progressive_tools=bool(raw.get("progressive_tools", True)),
@@ -627,6 +652,10 @@ def _decode_context(raw: Mapping[str, object] | None) -> ContextConfig | None:
         rules_budget_ratio=float(str(raw.get("rules_budget_ratio", 0.10))),
         tool_relevance_threshold=float(str(raw.get("tool_relevance_threshold", 0.12))),
         skill_relevance_threshold=float(str(raw.get("skill_relevance_threshold", 0.25))),
+        freeze_prompt_prefix=bool(raw.get("freeze_prompt_prefix", True)),
+        auto_compact_threshold_tokens=int(str(auto_compact_raw)) if auto_compact_raw is not None else None,
+        compact_reserve_tokens=int(str(raw.get("compact_reserve_tokens", 20_000))),
+        compact_keep_recent_tokens=int(str(raw.get("compact_keep_recent_tokens", 20_000))),
         tool_tiers=tool_tiers,
     )
 
@@ -904,6 +933,8 @@ def _encode_chat_provider(p: ChatProviderConfig) -> dict:
         out["reasoning_effort"] = p.reasoning_effort
     if p.requires_reasoning_echo is not None:
         out["requires_reasoning_echo"] = bool(p.requires_reasoning_echo)
+    if p.prompt_cache:
+        out["prompt_cache"] = p.prompt_cache
     return out
 
 
@@ -935,6 +966,8 @@ def _encode_chat(c: ChatConfig | None) -> dict | None:
         out["reasoning_as_content"] = True
     if c.requires_reasoning_echo and not provider_profiles_enabled:
         out["requires_reasoning_echo"] = True
+    if c.prompt_cache != "auto" and not provider_profiles_enabled:
+        out["prompt_cache"] = c.prompt_cache
     # Model config
     model_config_dict = _encode_model_config(c.model_config)
     if model_config_dict and not provider_profiles_enabled:
@@ -979,7 +1012,7 @@ def _encode_context(c: ContextConfig | None) -> dict | None:
     if c is None:
         return None
 
-    return {
+    out: dict[str, Any] = {
         "progressive_tools": bool(c.progressive_tools),
         "progressive_skills": bool(c.progressive_skills),
         "response_ratio": float(c.response_ratio),
@@ -991,8 +1024,14 @@ def _encode_context(c: ContextConfig | None) -> dict | None:
         "rules_budget_ratio": float(c.rules_budget_ratio),
         "tool_relevance_threshold": float(c.tool_relevance_threshold),
         "skill_relevance_threshold": float(c.skill_relevance_threshold),
+        "freeze_prompt_prefix": bool(c.freeze_prompt_prefix),
+        "compact_reserve_tokens": int(c.compact_reserve_tokens),
+        "compact_keep_recent_tokens": int(c.compact_keep_recent_tokens),
         "tool_tiers": dict(c.tool_tiers),
     }
+    if c.auto_compact_threshold_tokens is not None:
+        out["auto_compact_threshold_tokens"] = int(c.auto_compact_threshold_tokens)
+    return out
 
 
 def _encode_auth(cfg: AuthConfig) -> dict:

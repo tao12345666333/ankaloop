@@ -1768,3 +1768,224 @@ class TestLLMClientAclose:
         asyncio.run(client.aclose())
 
         assert closed == [True]
+
+
+class TestOverflowClassificationAndPromptCacheControls:
+    """Tests for provider overflow detection, clamping, unknown-model preflight, and caching."""
+
+    @pytest.mark.parametrize(
+        ("message", "status", "expected_window"),
+        [
+            ("prompt is too long: 215000 tokens > 200000 maximum", 400, 200_000),
+            ("This model's maximum context length is 131072 tokens.", 400, 131_072),
+            ("input token count (150000) exceeds the maximum number of tokens allowed (128000)", 400, 128_000),
+            ("context_length_exceeded: request exceeds the context window", 400, None),
+            ("Request Entity Too Large", 413, None),
+        ],
+    )
+    def test_classify_provider_error_recognizes_context_overflow(self, message, status, expected_window):
+        from ankaloop.llm import classify_provider_error
+
+        class FakeProviderExc(Exception):
+            def __init__(self, msg, code):
+                super().__init__(msg)
+                self.status_code = code
+
+        err = classify_provider_error(FakeProviderExc(message, status))
+        assert isinstance(err, ContextOverflowError)
+        assert err.kind == ProviderErrorKind.CONTEXT_OVERFLOW
+        assert err.from_provider is True
+        assert err.reported_context_window == expected_window
+
+    def test_rate_limit_tpm_is_not_misclassified_as_overflow(self):
+        from ankaloop.llm import classify_provider_error
+
+        class FakeRateLimitExc(Exception):
+            status_code = 400
+
+        err = classify_provider_error(
+            FakeRateLimitExc("Rate limit reached: tokens per minute (TPM) exceeded for model")
+        )
+        assert not isinstance(err, ContextOverflowError)
+        assert err.kind == ProviderErrorKind.RATE_LIMIT
+
+    def test_silent_context_overflow_detection(self):
+        from ankaloop.llm import LLMResponse, TokenUsage, is_silent_context_overflow
+
+        resp_over = LLMResponse(
+            content="ok",
+            stop_reason="stop",
+            usage=TokenUsage(input_tokens=130_000, output_tokens=5, total_tokens=130_005),
+        )
+        assert is_silent_context_overflow(resp_over, 128_000, authoritative_window=True) is True
+        assert is_silent_context_overflow(resp_over, 128_000, authoritative_window=False) is False
+
+        resp_empty_len = LLMResponse(
+            content=None,
+            stop_reason="length",
+            usage=TokenUsage(input_tokens=125_000, output_tokens=0, total_tokens=125_000),
+        )
+        assert is_silent_context_overflow(resp_empty_len, 128_000, authoritative_window=False) is True
+
+    def test_unknown_gateway_model_is_not_blocked_by_local_preflight(self):
+        with (
+            patch("ankaloop.models_db.load_models_cache", return_value=None),
+            patch("any_llm.AnyLLM.create") as mock_create,
+        ):
+            captured: dict = {}
+
+            def fake_completion(**kwargs):
+                captured.update(kwargs)
+                return SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=None), finish_reason="stop")
+                    ],
+                    usage=None,
+                )
+
+            mock_create.return_value = SimpleNamespace(completion=fake_completion)
+            client = OpenAIClient(
+                base_url="https://gateway.internal/v1",
+                api_key="test-key",
+                model="corp-gw/brand-new-model-v9",
+            )
+            # >200K estimated tokens should NOT be blocked locally for an unknown model.
+            resp = client.chat([{"role": "user", "content": "word " * 250_000}])
+            assert resp.content == "ok"
+            assert captured["model"] == "corp-gw/brand-new-model-v9"
+
+    def test_auto_output_limit_is_clamped_to_remaining_context(self):
+        with patch("any_llm.AnyLLM.create") as mock_create:
+            captured: dict = {}
+
+            def fake_completion(**kwargs):
+                captured.update(kwargs)
+                return SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=None), finish_reason="stop")
+                    ],
+                    usage=None,
+                )
+
+            mock_create.return_value = SimpleNamespace(completion=fake_completion)
+            client = OpenAIClient(
+                base_url="https://api.openai.com/v1",
+                api_key="test-key",
+                model="clamped-model",
+                model_config=ModelConfig(model_id="clamped-model", context_window=20_000, output_limit=16_000),
+            )
+            # ~10K tokens input + 16K default output would have overflowed before clamping;
+            # clamping shrinks max_tokens to fit instead of failing preflight.
+            resp = client.chat([{"role": "user", "content": "token " * 7_000}])
+            assert resp.content == "ok"
+            assert 256 <= captured["max_tokens"] < 16_000
+
+    def test_anthropic_prompt_cache_breakpoints_and_opt_out(self):
+        with patch("any_llm.AnyLLM.create") as mock_create:
+            calls: list[dict] = []
+
+            def fake_completion(**kwargs):
+                calls.append(kwargs)
+                return SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=None), finish_reason="stop")
+                    ],
+                    usage=None,
+                )
+
+            mock_create.return_value = SimpleNamespace(completion=fake_completion)
+            client = AnthropicClient(
+                api_key="test-key",
+                model="claude-sonnet-5-5",
+                prompt_cache="long",
+            )
+            msgs = [
+                {"role": "system", "content": "You are helpful."},
+                {"role": "user", "content": "Hello"},
+            ]
+            client.chat(msgs, prompt_cache_key="session-123")
+            assert len(calls) == 1
+            sent = calls[0]["messages"]
+            # Original caller messages are never mutated.
+            assert isinstance(msgs[0]["content"], str)
+            assert sent[0]["content"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+            assert sent[1]["content"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+            # Anthropic never receives OpenAI-only prompt_cache_key.
+            assert "prompt_cache_key" not in calls[0]
+
+            # cache_retention="none" disables breakpoints for one-off summarization calls.
+            client.chat(msgs, cache_retention="none")
+            assert calls[1]["messages"][0]["content"] == "You are helpful."
+            assert calls[1]["messages"][1]["content"] == "Hello"
+
+    def test_openai_prompt_cache_key_routing_and_gateway_safety(self):
+        with patch("any_llm.AnyLLM.create") as mock_create:
+            calls: list[dict] = []
+
+            def fake_completion(**kwargs):
+                calls.append(kwargs)
+                return SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=None), finish_reason="stop")
+                    ],
+                    usage=None,
+                )
+
+            mock_create.return_value = SimpleNamespace(completion=fake_completion)
+            official = OpenAIClient(
+                base_url="https://api.openai.com/v1",
+                api_key="test-key",
+                model="gpt-5.5",
+            )
+            official.chat([{"role": "user", "content": "hi"}], prompt_cache_key="s" * 80)
+            assert calls[-1]["prompt_cache_key"] == "s" * 64
+
+            # Custom gateway in "auto" mode does NOT get unknown prompt_cache_key field.
+            gateway = OpenAIClient(
+                base_url="https://custom-gateway.internal/v1",
+                api_key="test-key",
+                model="gw/model",
+            )
+            gateway.chat([{"role": "user", "content": "hi"}], prompt_cache_key="sess-1")
+            assert "prompt_cache_key" not in calls[-1]
+
+            # Explicit prompt_cache="short" opts a custom gateway in.
+            gateway_opt_in = OpenAIClient(
+                base_url="https://custom-gateway.internal/v1",
+                api_key="test-key",
+                model="gw/model",
+                prompt_cache="short",
+            )
+            gateway_opt_in.chat([{"role": "user", "content": "hi"}], prompt_cache_key="sess-1")
+            assert calls[-1]["prompt_cache_key"] == "sess-1"
+
+    def test_resolve_model_limits_preserves_gateway_discovered_window(self):
+        """BaseLLMClient must pass base_url so gateway /models windows are not clobbered by default 200K."""
+        from ankaloop.compaction import (
+            clear_gateway_model_metadata,
+            register_gateway_model_metadata,
+        )
+
+        clear_gateway_model_metadata()
+        try:
+            register_gateway_model_metadata(
+                "https://gw.example.com/v1",
+                "group/beam-all",
+                context_window=1_000_000,
+                output_limit=128_000,
+            )
+            with (
+                patch("ankaloop.models_db.load_models_cache", return_value=None),
+                patch("any_llm.AnyLLM.create", return_value=SimpleNamespace()),
+            ):
+                client = OpenAIClient(
+                    base_url="https://gw.example.com/v1",
+                    api_key="test-key",
+                    model="group/beam-all",
+                )
+                window, output_limit, authoritative = client._resolve_model_limits("group/beam-all")
+                assert window == 1_000_000
+                assert output_limit == 128_000
+                assert authoritative is True
+        finally:
+            clear_gateway_model_metadata()

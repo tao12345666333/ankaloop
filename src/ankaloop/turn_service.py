@@ -8,13 +8,14 @@ import uuid
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from rich.text import Text
 
-from .config import ChatConfig
-from .llm import ProviderError
-from .session_state import CompactionCheckpoint
+from .compaction import select_turns_to_compact
+from .config import AnkaloopConfig, ChatConfig
+from .llm import ContextOverflowError, ProviderError
+from .session_state import CompactionCheckpoint, SessionState
 from .tool_execution import ToolCallProtocolError
 from .tracing import internal_span, set_attributes, tool_spec_names
 from .tracing import semconv as sc
@@ -74,6 +75,40 @@ class TurnService:
         except (TypeError, ValueError, AttributeError):
             return ChatConfig().turn_deadline_seconds
 
+    async def _maybe_discover_gateway_metadata(self, turn_config: AnkaloopConfig) -> None:
+        """Probe a custom gateway's ``/models`` endpoint once per base URL.
+
+        Runs before context preparation and compaction so custom or prefixed
+        gateway models (such as ``agn/agnes-3.0-flash``) resolve their true
+        context window and output limit automatically when the gateway reports
+        them.
+        """
+        from .compaction import resolve_model_context_window
+        from .llm import BaseLLMClient, create_llm_client
+        from .models_db import is_custom_gateway_base_url
+
+        chat = turn_config.chat
+        if not chat or not chat.model or not is_custom_gateway_base_url(chat.base_url):
+            return
+        resolution = resolve_model_context_window(
+            chat.model,
+            provider_id=chat.model_config.provider_id if chat.model_config else None,
+            model_config=chat.model_config,
+            base_url=chat.base_url,
+        )
+        if resolution.source in {"config", "calibrated", "gateway"}:
+            return
+        try:
+            client = create_llm_client(chat)
+        except Exception:
+            return
+        if not isinstance(client, BaseLLMClient):
+            return
+        try:
+            await asyncio.to_thread(client.discover_gateway_metadata)
+        except Exception as exc:
+            logger.debug("Gateway metadata discovery failed: %s", exc)
+
     async def _process_message_inner(
         self, user_input: str, work_dir: Path | None, stream: bool, show_progress: bool
     ) -> str:
@@ -125,7 +160,7 @@ class TurnService:
         except Exception as exc:
             logger.warning("Tool journal turn_started write failed: %s", exc)
 
-        turn_messages = [{"role": "user", "content": user_input}]
+        turn_messages: list[dict[str, Any]] = [{"role": "user", "content": user_input}]
 
         try:
             with self._agent._create_progress_context(show_progress) as status:
@@ -136,16 +171,20 @@ class TurnService:
                 # `/model use` or config-file edit affects the next turn, but
                 # cannot mix providers between chat, compaction, and memory.
                 turn_config = self._agent._resolve_turn_config()
+                await self._maybe_discover_gateway_metadata(turn_config)
+                checkpoint_generation = draft.checkpoint.generation if draft.checkpoint is not None else 0
+                dynamic_skill_context: str | None = None
                 with internal_span(sc.SPAN_PREPARE_CONTEXT) as prepare_span:
                     history_to_add = draft.model_context(turn_messages)
                     conversation_tokens = self._agent._estimate_tokens(history_to_add)
-                    system_prompt = self._agent._get_system_prompt(
+                    system_prompt, dynamic_skill_context = self._agent.context_builder.get_turn_system_prompt(
                         work_dir,
                         user_input=user_input,
                         conversation_tokens=conversation_tokens,
+                        checkpoint_generation=checkpoint_generation,
                         cfg=turn_config,
                     )
-                    messages = [{"role": "system", "content": system_prompt}]
+                    messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
 
                     # Build tools before compaction so their schemas are included in
                     # the request-size decision.
@@ -162,116 +201,93 @@ class TurnService:
                         },
                     )
 
-                # Apply compaction if context is too large
-                cfg = turn_config
-                model = self._agent._resolve_model_name(cfg)
-                compaction_chat = replace(cfg.chat) if cfg.chat else ChatConfig()
-                compaction_chat.model = model
-
-                from .llm import create_llm_client
-
-                client = create_llm_client(compaction_chat)
-                self._agent._attach_context_overflow_observer(client)
-                try:
-                    compactor = self._agent._smart_compactor(
-                        client,
-                        model,
-                        model_config=cfg.chat.model_config if cfg.chat else None,
-                    )
-
-                    request_tokens = self._agent._estimate_tokens(messages + history_to_add, tools)
-                    if (
-                        request_tokens > compactor.threshold_tokens
-                        and self._agent._estimate_tokens(history_to_add) >= compactor.config.min_tokens_to_compact
-                    ):
-                        preserve_turns = max(compactor.config.preserve_last // 2, 1)
-                        covered_turn_count = max(len(draft.turns) - preserve_turns, 0)
-                        previous_covered_turns = (
-                            draft.checkpoint.covered_turn_count if draft.checkpoint is not None else 0
-                        )
-                        if covered_turn_count > previous_covered_turns:
-                            if not self._agent.ephemeral:
-                                status.update(
-                                    f"[bold]Agent {self._agent.name}[/bold] saving memories before compaction..."
-                                )
-                                await self._agent._run_memory_review(
-                                    conversation_snapshot=history_to_add,
-                                    system_prompt=system_prompt,
-                                    work_dir=work_dir,
-                                    status=status,
-                                    cfg=turn_config,
-                                )
-                                self._agent._last_memory_review_turn_count = len(draft.turns) + 1
-                            status.update(f"[bold]Agent {self._agent.name}[/bold] compacting context...")
-                            covered_message_count = draft.turns[covered_turn_count - 1].end_message
-                            previous_message_count = (
-                                draft.checkpoint.covered_message_count if draft.checkpoint is not None else 0
-                            )
-                            checkpoint_input = (
-                                deepcopy(draft.checkpoint.context) if draft.checkpoint is not None else []
-                            )
-                            checkpoint_input.extend(
-                                deepcopy(draft.messages[previous_message_count:covered_message_count])
-                            )
-                            with internal_span(sc.SPAN_COMPACT_CONTEXT) as compact_span:
-                                checkpoint_context, compaction_result = await asyncio.to_thread(
-                                    compactor.compact_checkpoint,
-                                    checkpoint_input,
-                                )
-                                draft.checkpoint = CompactionCheckpoint(
-                                    context=checkpoint_context,
-                                    covered_message_count=covered_message_count,
-                                    covered_turn_count=covered_turn_count,
-                                    generation=(draft.checkpoint.generation + 1 if draft.checkpoint is not None else 1),
-                                    strategy=compaction_result.strategy_used.value,
-                                    strategy_version=1,
-                                    original_tokens=compaction_result.original_tokens,
-                                    compacted_tokens=compaction_result.compacted_tokens,
-                                )
-                                set_attributes(
-                                    compact_span,
-                                    {
-                                        sc.ANKALOOP_COMPACTION_STRATEGY: draft.checkpoint.strategy,
-                                        sc.ANKALOOP_COMPACTION_INPUT_TOKENS: compaction_result.original_tokens,
-                                        sc.ANKALOOP_COMPACTION_OUTPUT_TOKENS: compaction_result.compacted_tokens,
-                                        sc.ANKALOOP_COMPACTION_GENERATION: draft.checkpoint.generation,
-                                    },
-                                )
-                            self._agent._emit_event(
-                                "context.compacted",
-                                {
-                                    "input_tokens": compaction_result.original_tokens,
-                                    "output_tokens": compaction_result.compacted_tokens,
-                                },
-                            )
-                            history_to_add = draft.model_context(turn_messages)
-                            conversation_tokens = self._agent._estimate_tokens(history_to_add)
-                            system_prompt = self._agent._get_system_prompt(
-                                work_dir,
-                                user_input=user_input,
-                                conversation_tokens=conversation_tokens,
-                                cfg=turn_config,
-                            )
-                            messages[0]["content"] = system_prompt
-                            self._agent.reset_memory_context_snapshot()
-                            self._agent.console.print("[dim]Context compacted to reduce token usage[/dim]")
-                finally:
-                    # See ToolLoop.run for why the client must be closed on the
-                    # loop that served it rather than left for GC to close later.
-                    await client.aclose()
-
-                messages.extend(history_to_add)
-
-                # Run chat with tools
-                result, tool_messages = await self._agent._run_with_tools(
-                    messages=messages,
+                # Apply proactive compaction if live context exceeds the threshold.
+                compacted_now, system_prompt, history_to_add = await self._maybe_compact_committed_turns(
+                    draft=draft,
+                    turn_messages=turn_messages,
+                    system_prompt=system_prompt,
+                    history_to_add=history_to_add,
                     tools=tools,
-                    tool_registry=tool_registry,
-                    stream=stream,
-                    status=status,
                     work_dir=work_dir,
-                    cfg=turn_config,
+                    user_input=user_input,
+                    status=status,
+                    turn_config=turn_config,
+                    force=False,
                 )
+                if compacted_now:
+                    messages[0]["content"] = system_prompt
+
+                def _assemble_request_messages(
+                    sys_prompt: str,
+                    hist: list[dict[str, Any]],
+                    skill_addendum: str | None,
+                ) -> list[dict[str, Any]]:
+                    assembled: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}, *hist]
+                    if skill_addendum and len(assembled) > 1 and assembled[-1].get("role") == "user":
+                        last_user = dict(assembled[-1])
+                        content = str(last_user.get("content") or "")
+                        last_user["content"] = f"{skill_addendum}\n\n{content}" if content else skill_addendum
+                        assembled[-1] = last_user
+                    return assembled
+
+                messages = _assemble_request_messages(system_prompt, history_to_add, dynamic_skill_context)
+
+                # Run chat with tools, with one reactive overflow recovery attempt
+                # if the provider or preflight reports context overflow on entry.
+                try:
+                    result, tool_messages = await self._agent._run_with_tools(
+                        messages=messages,
+                        tools=tools,
+                        tool_registry=tool_registry,
+                        stream=stream,
+                        status=status,
+                        work_dir=work_dir,
+                        cfg=turn_config,
+                    )
+                except ContextOverflowError as overflow_err:
+                    if overflow_err.partial_output:
+                        raise
+                    logger.warning(
+                        "Context overflow detected (%s); attempting single compact-and-retry recovery",
+                        overflow_err,
+                    )
+                    recovered, system_prompt, history_to_add = await self._maybe_compact_committed_turns(
+                        draft=draft,
+                        turn_messages=turn_messages,
+                        system_prompt=system_prompt,
+                        history_to_add=history_to_add,
+                        tools=tools,
+                        work_dir=work_dir,
+                        user_input=user_input,
+                        status=status,
+                        turn_config=turn_config,
+                        force=True,
+                    )
+                    if not recovered:
+                        logger.warning("Context overflow recovery could not compact any additional committed turns")
+                        raise
+                    self._agent._emit_event(
+                        "context.overflow_recovered",
+                        {
+                            "scope": "turn",
+                            "context_window": overflow_err.context_window,
+                            "reported_context_window": overflow_err.reported_context_window,
+                        },
+                    )
+                    messages = _assemble_request_messages(system_prompt, history_to_add, dynamic_skill_context)
+                    try:
+                        result, tool_messages = await self._agent._run_with_tools(
+                            messages=messages,
+                            tools=tools,
+                            tool_registry=tool_registry,
+                            stream=stream,
+                            status=status,
+                            work_dir=work_dir,
+                            cfg=turn_config,
+                        )
+                    except ContextOverflowError:
+                        logger.error("Context overflow recovery failed after one compact-and-retry attempt")
+                        raise
 
                 turn_messages.extend(tool_messages)
                 # The tool loop commits the final assistant message (with its
@@ -351,6 +367,143 @@ class TurnService:
                 raise
             self._agent.console.print(Text.assemble(("Agent execution failed: ", "red"), str(e)))
             raise self._agent._agent_execution_error(f"Agent execution failed: {e}") from e
+
+    async def _maybe_compact_committed_turns(
+        self,
+        *,
+        draft: SessionState,
+        turn_messages: list[dict[str, Any]],
+        system_prompt: str,
+        history_to_add: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        work_dir: Path | None,
+        user_input: str,
+        status: Any,
+        turn_config: AnkaloopConfig,
+        force: bool,
+    ) -> tuple[bool, str, list[dict[str, Any]]]:
+        """Compact a prefix of committed turns when live context exceeds threshold or on overflow."""
+        from .llm import create_llm_client
+
+        cfg = turn_config
+        chat_cfg = cfg.chat
+        model = self._agent._resolve_model_name(cfg)
+        compaction_chat = replace(chat_cfg) if chat_cfg else ChatConfig()
+        compaction_chat.model = model
+
+        client = create_llm_client(compaction_chat)
+        self._agent._attach_context_overflow_observer(client)
+        try:
+            compaction_cfg = self._agent._build_compaction_config(cfg)
+            compactor = self._agent._smart_compactor(
+                client,
+                model,
+                config=compaction_cfg,
+                model_config=chat_cfg.model_config if chat_cfg else None,
+                provider_id=chat_cfg.api_type if chat_cfg else None,
+                base_url=chat_cfg.base_url if chat_cfg else None,
+            )
+
+            probe_messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}, *history_to_add]
+            request_tokens, has_api_usage = self._agent._estimate_live_context_tokens(probe_messages, tools)
+            threshold_fn = getattr(compactor, "effective_threshold_tokens", None)
+            threshold = (
+                threshold_fn(has_api_usage=has_api_usage) if callable(threshold_fn) else compactor.threshold_tokens
+            )
+
+            should_compact = force or (
+                request_tokens > threshold
+                and self._agent._estimate_tokens(history_to_add) >= compactor.config.min_tokens_to_compact
+            )
+            if not should_compact or not draft.turns:
+                return False, system_prompt, history_to_add
+
+            previous_covered_turns = draft.checkpoint.covered_turn_count if draft.checkpoint is not None else 0
+            keep_recent = getattr(compactor.config, "keep_recent_tokens", None)
+            if isinstance(keep_recent, int):
+                effective_keep = keep_recent // 2 if force else keep_recent
+                covered_turn_count = select_turns_to_compact(
+                    draft.turns,
+                    draft.messages,
+                    previous_covered_turns=previous_covered_turns,
+                    keep_recent_tokens=effective_keep,
+                    min_preserve_turns=1,
+                )
+                if force and covered_turn_count <= previous_covered_turns:
+                    # On reactive overflow recovery, allow compacting all committed
+                    # turns so the current user prompt can still run.
+                    covered_turn_count = len(draft.turns)
+            else:
+                preserve_turns = 0 if force else max(compactor.config.preserve_last // 2, 1)
+                covered_turn_count = max(len(draft.turns) - preserve_turns, 0)
+
+            if covered_turn_count <= previous_covered_turns:
+                return False, system_prompt, history_to_add
+
+            if not self._agent.ephemeral and not force:
+                status.update(f"[bold]Agent {self._agent.name}[/bold] saving memories before compaction...")
+                await self._agent._run_memory_review(
+                    conversation_snapshot=history_to_add,
+                    system_prompt=system_prompt,
+                    work_dir=work_dir,
+                    status=status,
+                    cfg=turn_config,
+                )
+                self._agent._last_memory_review_turn_count = len(draft.turns) + 1
+
+            status.update(f"[bold]Agent {self._agent.name}[/bold] compacting context...")
+            covered_message_count = draft.turns[covered_turn_count - 1].end_message
+            previous_message_count = draft.checkpoint.covered_message_count if draft.checkpoint is not None else 0
+            checkpoint_input = deepcopy(draft.checkpoint.context) if draft.checkpoint is not None else []
+            checkpoint_input.extend(deepcopy(draft.messages[previous_message_count:covered_message_count]))
+
+            with internal_span(sc.SPAN_COMPACT_CONTEXT) as compact_span:
+                checkpoint_context, compaction_result = await asyncio.to_thread(
+                    compactor.compact_checkpoint,
+                    checkpoint_input,
+                )
+                draft.checkpoint = CompactionCheckpoint(
+                    context=checkpoint_context,
+                    covered_message_count=covered_message_count,
+                    covered_turn_count=covered_turn_count,
+                    generation=(draft.checkpoint.generation + 1 if draft.checkpoint is not None else 1),
+                    strategy=compaction_result.strategy_used.value,
+                    strategy_version=1,
+                    original_tokens=compaction_result.original_tokens,
+                    compacted_tokens=compaction_result.compacted_tokens,
+                )
+                set_attributes(
+                    compact_span,
+                    {
+                        sc.ANKALOOP_COMPACTION_STRATEGY: draft.checkpoint.strategy,
+                        sc.ANKALOOP_COMPACTION_INPUT_TOKENS: compaction_result.original_tokens,
+                        sc.ANKALOOP_COMPACTION_OUTPUT_TOKENS: compaction_result.compacted_tokens,
+                        sc.ANKALOOP_COMPACTION_GENERATION: draft.checkpoint.generation,
+                    },
+                )
+
+            self._agent._emit_event(
+                "context.compacted",
+                {
+                    "input_tokens": compaction_result.original_tokens,
+                    "output_tokens": compaction_result.compacted_tokens,
+                    "forced": force,
+                },
+            )
+            self._agent.reset_prefix_snapshot()
+            new_history = draft.model_context(turn_messages)
+            new_conversation_tokens = self._agent._estimate_tokens(new_history)
+            new_system_prompt, _ = self._agent.context_builder.get_turn_system_prompt(
+                work_dir,
+                user_input=user_input,
+                conversation_tokens=new_conversation_tokens,
+                checkpoint_generation=draft.checkpoint.generation,
+                cfg=turn_config,
+            )
+            self._agent.console.print("[dim]Context compacted to reduce token usage[/dim]")
+            return True, new_system_prompt, new_history
+        finally:
+            await client.aclose()
 
     def _journal_turn_terminal(self, turn_id: str, *, cancelled: bool = False, error: str | None = None) -> None:
         """Best-effort terminal journal event so open intents become

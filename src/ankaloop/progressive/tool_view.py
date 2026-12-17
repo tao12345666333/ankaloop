@@ -54,8 +54,16 @@ class ProgressiveToolView:
         budget_tokens: int,
         relevance_threshold: float,
         tier_overrides: dict[str, str] | None = None,
+        pinned_tools: set[str] | None = None,
+        freeze_existing: bool = False,
     ) -> ToolSelectionResult:
         tier_overrides = tier_overrides or {}
+        pinned = pinned_tools or set()
+        # Once a checkpoint generation has established its frozen tool set,
+        # avoid speculative relevance additions that mutate the tool prefix
+        # and invalidate the entire conversation KV cache on later turns;
+        # only explicit user tool mentions expand the frozen set.
+        strict_frozen = bool(freeze_existing and pinned)
         conversation_text = "\n".join(str(m.get("content", "")) for m in conversation)
 
         tool_map = {self._tool_name(spec): spec for spec in tools if self._tool_name(spec)}
@@ -75,8 +83,12 @@ class ProgressiveToolView:
                 excluded.append(name)
                 continue
 
-            if tier == ToolTier.ALWAYS:
+            if tier == ToolTier.ALWAYS or name in pinned:
                 always.append(spec)
+                continue
+
+            if strict_frozen and name not in relevant_tools:
+                excluded.append(name)
                 continue
 
             score = self.scorer.score_tool(
@@ -98,7 +110,7 @@ class ProgressiveToolView:
         selected = list(always)
         remaining_budget = max(budget_tokens - self._estimate_specs_tokens(always), 0)
 
-        candidates.sort(key=lambda item: item[1], reverse=True)
+        candidates.sort(key=lambda item: (-item[1], self._tool_name(item[0])))
         for spec, score in candidates:
             if score < relevance_threshold:
                 excluded.append(self._tool_name(spec))
@@ -110,6 +122,10 @@ class ProgressiveToolView:
                 remaining_budget -= tool_tokens
             else:
                 excluded.append(self._tool_name(spec))
+
+        # Keep deterministic alphabetical ordering so prompt cache prefixes
+        # never break just because relevance scores shifted between turns.
+        selected.sort(key=self._tool_name)
 
         hidden_count = max(len(tools) - len(selected), 0)
         return ToolSelectionResult(

@@ -618,3 +618,46 @@ def test_encode_memory_omits_defaults_and_secrets_when_unset():
 
 def test_decode_memory_none():
     assert config_module._decode_memory(None) is None
+
+
+def test_decode_encode_context_and_prompt_cache_roundtrip():
+    chat = config_module._decode_chat(
+        {
+            "model": "gpt-5.5",
+            "prompt_cache": "long",
+            "active_provider": "gw",
+            "providers": {
+                "gw": {
+                    "base_url": "https://gw.example/v1",
+                    "model": "gw/claude-sonnet-5-5",
+                    "api_type": "anthropic",
+                    "prompt_cache": "short",
+                }
+            },
+        }
+    )
+    assert chat is not None
+    assert chat.prompt_cache == "short"
+    encoded_chat = config_module._encode_chat(chat)
+    assert encoded_chat is not None
+    assert encoded_chat["providers"]["gw"]["prompt_cache"] == "short"
+
+    ctx = config_module._decode_context(
+        {
+            "freeze_prompt_prefix": False,
+            "auto_compact_threshold_tokens": 160_000,
+            "compact_reserve_tokens": 24_000,
+            "compact_keep_recent_tokens": 18_000,
+        }
+    )
+    assert ctx is not None
+    assert ctx.freeze_prompt_prefix is False
+    assert ctx.auto_compact_threshold_tokens == 160_000
+    assert ctx.compact_reserve_tokens == 24_000
+    assert ctx.compact_keep_recent_tokens == 18_000
+    encoded_ctx = config_module._encode_context(ctx)
+    assert encoded_ctx is not None
+    assert encoded_ctx["auto_compact_threshold_tokens"] == 160_000
+    assert encoded_ctx["compact_reserve_tokens"] == 24_000
+    assert encoded_ctx["compact_keep_recent_tokens"] == 18_000
+    assert encoded_ctx["freeze_prompt_prefix"] is False

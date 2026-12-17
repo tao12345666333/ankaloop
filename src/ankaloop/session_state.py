@@ -45,6 +45,7 @@ class SessionUsage:
     total_output_tokens: int = 0
     total_cached_input_tokens: int = 0
     total_cache_write_input_tokens: int = 0
+    total_cache_missed_tokens: int = 0
     usage_reported_llm_calls: int = 0
     estimated_input_llm_calls: int = 0
     last_context_tokens: int = 0

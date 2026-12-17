@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from ..compaction import get_model_context_window
+from ..compaction import estimate_string_tokens, get_model_context_window
 
 if TYPE_CHECKING:
     from ..config import ModelConfig
@@ -44,8 +44,9 @@ class ContextBudgetManager:
         model: str,
         config: object | None = None,
         model_config: ModelConfig | None = None,
+        base_url: str | None = None,
     ):
-        self.model_window = get_model_context_window(model, model_config=model_config)
+        self.model_window = get_model_context_window(model, model_config=model_config, base_url=base_url)
         self.config = config or ContextBudgetDefaults()
 
     def calculate_budget(self, conversation_tokens: int) -> ContextBudget:
@@ -118,7 +119,7 @@ class ContextBudgetManager:
 
 
 def estimate_text_tokens(text: str) -> int:
-    """Cheap approximation for plain-text token counting."""
+    """Cheap CJK-aware approximation for plain-text token counting."""
     if not text:
         return 0
-    return max(len(text) // 4, 1)
+    return max(estimate_string_tokens(text, use_tiktoken=False), 1)

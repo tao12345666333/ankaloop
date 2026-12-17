@@ -9,6 +9,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Gateway-aware context window discovery, reactive overflow self-healing, and cache-preserving compaction**:
+  - **Gateway `/models` discovery & model ID normalization**: Custom OpenAI-compatible gateways are
+    probed once per base URL (`GET /models`, cached with negative caching on failure) to read
+    declared `context_window`/`context_length`/`max_output_tokens`, while `models_db` strips
+    multi-segment gateway routing prefixes, cloud prefixes (`us.anthropic.*`), and variant/date
+    suffixes (`:thinking`, `@20250514`, `-v1:0`) with version-boundary and non-chat guards.
+  - **Authoritative resolution, runtime calibration & removal of hardcoded model tables**: Context
+    window resolution tracks its source (`config > calibrated > gateway > database > default`) and
+    removes the hardcoded `MODEL_CONTEXT_WINDOWS` table and string-based family heuristics. Unknown
+    models fall back to the soft `DEFAULT_CONTEXT_WINDOW` without being blocked by local preflight
+    checks, auto-selected `max_tokens` is clamped to remaining headroom, and provider overflow
+    errors automatically calibrate the runtime window.
+  - **Provider overflow detection & single-attempt recovery**: `classify_provider_error` recognizes
+    overflow errors across major providers/gateways (including HTTP 413 and silent overflows,
+    excluding TPM/rate-limit errors). Both `TurnService` and `ToolLoop` recover with at most one
+    compact-and-retry attempt.
+  - **Usage-anchored incremental compaction & CJK accuracy**: Auto-compaction anchors on API
+    `usage` with configurable `[context]` `compact_reserve_tokens`, `compact_keep_recent_tokens`,
+    and optional `auto_compact_threshold_tokens`, uses CJK-aware fallback token estimation,
+    updates prior summaries incrementally via `<previous_summary>` with `cache_retention="none"`,
+    and rejects empty, truncated, or tool-calling summaries.
+  - **Prompt cache prefix stability & telemetry**: `[context].freeze_prompt_prefix` (default `true`)
+    keeps the system prompt byte-identical and freezes the alphabetically sorted tool list per
+    compaction generation (appending newly matched skills to the user turn and avoiding in-place
+    mutation of old tool outputs). `[chat].prompt_cache` (`"auto" | "off" | "short" | "long"`)
+    adds Anthropic `cache_control` breakpoints and OpenAI `prompt_cache_key`, while session usage
+    tracks `cache_hit_rate` and `total_cache_missed_tokens`.
+
 - **Context.dev is a third built-in provider for `web_search` and `web_fetch`**: Context.dev
   serves search and scrape without an account, so it joins Exa and Firecrawl as a keyless
   option. `auto` now tries Exa, then Firecrawl, then Context.dev, and only reports failure when

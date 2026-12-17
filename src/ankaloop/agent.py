@@ -21,7 +21,9 @@ from .agent_spec import ResolvedAgentSpec, get_default_agent_spec
 from .application_services import ApplicationServices
 from .auth import invalidate_api_key_cache
 from .compaction import (
+    CompactionConfig,
     SmartCompactor,
+    calibrate_model_context_window,
     estimate_request_tokens,
     estimate_tokens,
     get_model_context_window,
@@ -245,16 +247,24 @@ class Agent:
         self.total_output_tokens: int = 0
         self.total_cached_input_tokens: int = 0
         self.total_cache_write_input_tokens: int = 0
+        self.total_cache_missed_tokens: int = 0
         self.usage_reported_llm_calls: int = 0
         self.estimated_input_llm_calls: int = 0
         self.last_context_tokens: int = 0
         self.last_context_window: int = 0
         self.last_output_tokens: int | None = None
         self.last_usage_from_api: bool = False
+        self._last_api_estimated_tokens: int = 0
+        self._cache_baseline_prompt_tokens: int = 0
+        self._cache_baseline_model: str | None = None
         self._last_memory_review_turn_count: int = 0
         self._frozen_memory_project_root: Path | None = None
         self._frozen_persona_context: str = ""
         self._frozen_memory_context: str = ""
+        self._frozen_prefix_key: tuple[int, str, str] | None = None
+        self._frozen_system_prompt: str = ""
+        self._pinned_tool_names: set[str] = set()
+        self._injected_skill_names: set[str] = set()
         self._pending_memory_review_tasks: set[asyncio.Task[None]] = set()
         self._lifecycle_lock = asyncio.Lock()
         self._closed = False
@@ -354,6 +364,7 @@ class Agent:
         state.usage.total_output_tokens = self.total_output_tokens
         state.usage.total_cached_input_tokens = self.total_cached_input_tokens
         state.usage.total_cache_write_input_tokens = self.total_cache_write_input_tokens
+        state.usage.total_cache_missed_tokens = self.total_cache_missed_tokens
         state.usage.usage_reported_llm_calls = self.usage_reported_llm_calls
         state.usage.estimated_input_llm_calls = self.estimated_input_llm_calls
         state.usage.last_context_tokens = self.last_context_tokens
@@ -373,6 +384,7 @@ class Agent:
         self.total_output_tokens = state.usage.total_output_tokens
         self.total_cached_input_tokens = state.usage.total_cached_input_tokens
         self.total_cache_write_input_tokens = state.usage.total_cache_write_input_tokens
+        self.total_cache_missed_tokens = state.usage.total_cache_missed_tokens
         self.usage_reported_llm_calls = state.usage.usage_reported_llm_calls
         self.estimated_input_llm_calls = state.usage.estimated_input_llm_calls
         self.last_context_tokens = state.usage.last_context_tokens
@@ -459,6 +471,7 @@ class Agent:
             "total_output_tokens",
             "total_cached_input_tokens",
             "total_cache_write_input_tokens",
+            "total_cache_missed_tokens",
             "usage_reported_llm_calls",
             "estimated_input_llm_calls",
         ):
@@ -535,6 +548,56 @@ class Agent:
         self._frozen_persona_context = ""
         self._frozen_memory_context = ""
 
+    def reset_cache_baseline(self) -> None:
+        """Reset prompt-cache miss tracking and API usage anchor (e.g. after compaction)."""
+        self._cache_baseline_prompt_tokens = 0
+        self._last_api_estimated_tokens = 0
+        self.last_usage_from_api = False
+
+    def reset_prefix_snapshot(self) -> None:
+        """Invalidate frozen system prompt, pinned tools, skills, and cache baseline."""
+        self.reset_memory_context_snapshot()
+        self.reset_cache_baseline()
+        self._frozen_prefix_key = None
+        self._frozen_system_prompt = ""
+        self._pinned_tool_names = set()
+        self._injected_skill_names = set()
+
+    def _build_compaction_config(self, cfg: AnkaloopConfig | None = None) -> CompactionConfig:
+        """Build a CompactionConfig honoring ``[context]`` compaction knobs."""
+        context_cfg = cfg.context if cfg and cfg.context else ContextConfig()
+        return CompactionConfig(
+            reserve_tokens=max(0, int(context_cfg.compact_reserve_tokens)),
+            keep_recent_tokens=max(0, int(context_cfg.compact_keep_recent_tokens)),
+            soft_threshold_tokens=context_cfg.auto_compact_threshold_tokens,
+        )
+
+    def _estimate_live_context_tokens(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+    ) -> tuple[int, bool]:
+        """Estimate live request tokens anchored to the latest provider API usage.
+
+        Returns ``(tokens, anchored_to_api_usage)``. When the provider reported
+        ``usage.prompt_tokens`` on the previous call within the same prefix,
+        adds only the estimated delta of newly appended messages so CJK, code,
+        and tool-schema tokenizer drift does not trigger early or late compaction.
+        """
+        current_est = self._estimate_tokens(messages, tools)
+        if self.last_usage_from_api and self.last_context_tokens > 0:
+            if self._last_api_estimated_tokens > 0:
+                delta_est = current_est - self._last_api_estimated_tokens
+                if delta_est >= 0:
+                    return self.last_context_tokens + delta_est, True
+                # Messages shrank slightly (e.g. different tool view); apply bounded scale.
+                ratio = max(0.5, min(4.0, self.last_context_tokens / self._last_api_estimated_tokens))
+                return max(1, int(current_est * ratio)), True
+            # Across a process restart, _last_api_estimated_tokens is unset,
+            # while last_context_tokens was restored from the session snapshot.
+            return max(current_est, self.last_context_tokens), True
+        return current_est, False
+
     def _get_memory_prompt_context(self, work_dir: Path | None) -> tuple[str, str]:
         """Return the session-frozen persona and memory prompt context."""
         memory_project_root = self._resolve_memory_project_root(work_dir)
@@ -575,8 +638,12 @@ class Agent:
             context_window = get_model_context_window(
                 self._resolve_model_name(cfg),
                 model_config=model_config,
+                base_url=cfg.chat.base_url if cfg.chat else None,
             )
         usage_ratio = self.last_context_tokens / context_window if context_window else 0.0
+        cache_hit_rate = (
+            self.total_cached_input_tokens / self.total_input_tokens if self.total_input_tokens > 0 else 0.0
+        )
         return {
             "context_tokens": self.last_context_tokens,
             "context_window": context_window,
@@ -588,6 +655,8 @@ class Agent:
             "total_tokens": self.total_input_tokens + self.total_output_tokens,
             "total_cached_input_tokens": self.total_cached_input_tokens,
             "total_cache_write_input_tokens": self.total_cache_write_input_tokens,
+            "total_cache_missed_tokens": self.total_cache_missed_tokens,
+            "cache_hit_rate": cache_hit_rate,
             "usage_reported_llm_calls": self.usage_reported_llm_calls,
             "estimated_input_llm_calls": self.estimated_input_llm_calls,
             "total_llm_calls": self.total_llm_calls,
@@ -689,11 +758,17 @@ class Agent:
         model_name: str | None = None,
         model_config: ModelConfig | None = None,
         context_config: ContextConfig | None = None,
+        base_url: str | None = None,
     ) -> ContextBudget:
         """Calculate context budget for current request."""
         context_cfg = context_config or self._resolve_context_config()
         model = model_name or self._resolve_model_name()
-        manager = ContextBudgetManager(model=model, config=context_cfg, model_config=model_config)
+        manager = ContextBudgetManager(
+            model=model,
+            config=context_cfg,
+            model_config=model_config,
+            base_url=base_url,
+        )
         return manager.calculate_budget(conversation_tokens)
 
     def _trim_to_token_budget(self, text: str, token_budget: int) -> str:
@@ -1345,7 +1420,7 @@ class Agent:
             self._apply_session_state(candidate)
             self.current_request_llm_calls = 0
             self.current_request_tool_calls = 0
-            self.reset_memory_context_snapshot()
+            self.reset_prefix_snapshot()
 
     async def _cancel_delegated_tasks(self) -> int:
         """Cancel and await delegated tasks owned by this Agent session."""
@@ -1479,6 +1554,8 @@ class Agent:
         stream_callback: Any | None = None,
         reasoning_callback: Any | None = None,
         cfg: ChatConfig | None = None,
+        prompt_cache_key: str | None = None,
+        cache_retention: str | None = None,
     ) -> Any:
         """Call a provider with timeout and bounded transient-error retries."""
         policy = cfg or ChatConfig()
@@ -1494,28 +1571,59 @@ class Agent:
                 stream_callback(chunk)
 
         callback = tracked_callback if stream_callback is not None else None
+        cache_kwargs: dict[str, Any] = {}
+        if prompt_cache_key is not None:
+            cache_kwargs["prompt_cache_key"] = prompt_cache_key
+        if cache_retention is not None:
+            cache_kwargs["cache_retention"] = cache_retention
 
         async def call_once() -> Any:
             async_chat = getattr(llm_client, "achat", None)
             if callable(async_chat):
-                return await async_chat(
+                try:
+                    return await async_chat(
+                        messages=messages,
+                        tools=tools,
+                        stream_callback=callback,
+                        reasoning_callback=reasoning_callback,
+                        **cache_kwargs,
+                    )
+                except TypeError as exc:
+                    if not cache_kwargs or not any(k in str(exc) for k in cache_kwargs):
+                        raise
+                    return await async_chat(
+                        messages=messages,
+                        tools=tools,
+                        stream_callback=callback,
+                        reasoning_callback=reasoning_callback,
+                    )
+            try:
+                return await asyncio.to_thread(
+                    llm_client.chat,
+                    messages=messages,
+                    tools=tools,
+                    stream_callback=callback,
+                    reasoning_callback=reasoning_callback,
+                    **cache_kwargs,
+                )
+            except TypeError as exc:
+                if not cache_kwargs or not any(k in str(exc) for k in cache_kwargs):
+                    raise
+                return await asyncio.to_thread(
+                    llm_client.chat,
                     messages=messages,
                     tools=tools,
                     stream_callback=callback,
                     reasoning_callback=reasoning_callback,
                 )
-            return await asyncio.to_thread(
-                llm_client.chat,
-                messages=messages,
-                tools=tools,
-                stream_callback=callback,
-                reasoning_callback=reasoning_callback,
-            )
+
+        model_name = self._llm_model_name(llm_client, policy)
+        provider_name = self._llm_provider_name(llm_client, policy)
 
         # One ``chat`` span per logical call; retries are events on it.
         with chat_span(
-            self._llm_model_name(llm_client, policy),
-            provider=self._llm_provider_name(llm_client, policy),
+            model_name,
+            provider=provider_name,
             messages=messages,
             tools=tools,
         ) as span:
@@ -1534,6 +1642,23 @@ class Agent:
                 except Exception as exc:
                     provider_error = classify_provider_error(exc, partial_output=emitted_output)
                     if isinstance(provider_error, ContextOverflowError):
+                        if provider_error.from_provider:
+                            est_tokens = estimate_request_tokens(messages, tools)
+                            if provider_error.input_tokens <= 0:
+                                provider_error.input_tokens = est_tokens
+                            learned_window = provider_error.reported_context_window or max(1024, int(est_tokens * 0.9))
+                            if provider_error.context_window <= 0:
+                                provider_error.context_window = learned_window
+                            if model_name:
+                                calibrate_model_context_window(
+                                    model_name,
+                                    learned_window,
+                                    base_url=getattr(llm_client, "_base_url", None) or policy.base_url,
+                                    provider_id=provider_name,
+                                )
+                                invalidate = getattr(llm_client, "invalidate_request_limit_cache", None)
+                                if callable(invalidate):
+                                    invalidate()
                         if not provider_error.timeline_emitted:
                             self._record_context_overflow(provider_error)
                         if provider_error is exc:
@@ -1617,14 +1742,22 @@ class Agent:
         response: Any,
         estimated_input_tokens: int,
         context_window: int,
+        *,
+        model: str | None = None,
     ) -> None:
-        """Record context occupancy and provider-reported token consumption."""
+        """Record context occupancy, provider-reported token consumption, and cache telemetry."""
         usage = getattr(response, "usage", None)
         self.last_context_window = context_window
+        if model and self._cache_baseline_model and model != self._cache_baseline_model:
+            self._cache_baseline_prompt_tokens = 0
+        if model:
+            self._cache_baseline_model = model
+
         if usage is None:
             self.last_context_tokens = estimated_input_tokens
             self.last_output_tokens = None
             self.last_usage_from_api = False
+            self._last_api_estimated_tokens = 0
             self.total_input_tokens += estimated_input_tokens
             self.estimated_input_llm_calls += 1
             self._emit_event(
@@ -1638,20 +1771,42 @@ class Agent:
             )
             return
 
+        # Compute cache-miss telemetry relative to the previous call's prompt
+        # prefix (Pi's cache-stats.ts formula: ignore <=1024-token noise and
+        # only measure when the provider reports cache read/write metrics).
+        provider_reports_cache = (
+            usage.cached_input_tokens > 0
+            or usage.cache_write_input_tokens > 0
+            or self.total_cached_input_tokens > 0
+            or self.total_cache_write_input_tokens > 0
+        )
+        cache_missed_tokens = 0
+        if provider_reports_cache and self._cache_baseline_prompt_tokens > 0:
+            delta_miss = self._cache_baseline_prompt_tokens - usage.cached_input_tokens
+            if delta_miss > 1024:
+                cache_missed_tokens = delta_miss
+                self.total_cache_missed_tokens += cache_missed_tokens
+
         self.last_context_tokens = usage.prompt_tokens
         self.last_output_tokens = usage.output_tokens
         self.last_usage_from_api = True
+        self._last_api_estimated_tokens = estimated_input_tokens
+        self._cache_baseline_prompt_tokens = usage.prompt_tokens
         self.total_input_tokens += usage.prompt_tokens
         self.total_output_tokens += usage.output_tokens
         self.total_cached_input_tokens += usage.cached_input_tokens
         self.total_cache_write_input_tokens += usage.cache_write_input_tokens
         self.usage_reported_llm_calls += 1
+        cache_hit_rate = usage.cached_input_tokens / usage.prompt_tokens if usage.prompt_tokens > 0 else 0.0
         self._emit_event(
             "llm.usage",
             {
                 "input_tokens": usage.prompt_tokens,
                 "output_tokens": usage.output_tokens,
                 "cached_input_tokens": usage.cached_input_tokens,
+                "cache_write_input_tokens": usage.cache_write_input_tokens,
+                "cache_missed_tokens": cache_missed_tokens,
+                "cache_hit_rate": cache_hit_rate,
                 "total_tokens": usage.total_tokens,
                 "context_window": context_window,
                 "usage_from_api": True,

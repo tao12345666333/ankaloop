@@ -14,10 +14,15 @@ from typing import TYPE_CHECKING, Any
 
 from rich.status import Status
 
-from .compaction import CompactionConfig, estimate_request_tokens, get_model_context_window
+from .compaction import (
+    CompactionConfig,
+    estimate_request_tokens,
+    get_model_context_window,
+    resolve_model_context_window,
+)
 from .config import AnkaloopConfig
 from .hooks import HookDecision
-from .llm import ProviderError
+from .llm import ContextOverflowError, ProviderError, is_silent_context_overflow
 from .tool_execution import (
     ToolCallProtocolError,
     ToolCapability,
@@ -227,11 +232,104 @@ class ToolLoop:
             config=cfg,
             task_manager=self._agent._task_manager,
         )
-        compaction_config = CompactionConfig()
-        context_window = get_model_context_window(model, model_config=model_config)
-        input_token_budget = int(
-            context_window * (1 - compaction_config.safety_margin) * compaction_config.threshold_ratio
+        build_cfg_fn = getattr(self._agent, "_build_compaction_config", None)
+        compaction_config = (
+            build_cfg_fn(cfg)
+            if callable(build_cfg_fn) and isinstance(build_cfg_fn(cfg), CompactionConfig)
+            else CompactionConfig()
         )
+        provider_id = cfg.chat.api_type if cfg.chat else None
+        base_url = getattr(llm_client, "_base_url", None) or (cfg.chat.base_url if cfg.chat else None)
+
+        def _current_context_window() -> tuple[int, bool]:
+            resolution = resolve_model_context_window(
+                model,
+                provider_id=provider_id,
+                model_config=model_config,
+                base_url=base_url,
+            )
+            window = get_model_context_window(
+                model,
+                provider_id=provider_id,
+                model_config=model_config,
+                base_url=base_url,
+            )
+            if window != resolution.window:
+                return window, True
+            return resolution.window, resolution.is_authoritative
+
+        def _live_tokens(msgs: list[dict[str, Any]], tool_specs: list[dict[str, Any]] | None) -> tuple[int, bool]:
+            live_fn = getattr(self._agent, "_estimate_live_context_tokens", None)
+            if callable(live_fn):
+                res = live_fn(msgs, tool_specs)
+                if isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], int):
+                    return res[0], bool(res[1])
+            return estimate_request_tokens(msgs, tool_specs), False
+
+        def _mid_loop_threshold(window: int, *, has_api_usage: bool) -> int:
+            if has_api_usage:
+                reserve = min(max(compaction_config.reserve_tokens, 0), window // 2)
+                threshold = max(compaction_config.min_tokens_to_compact, window - reserve)
+            else:
+                available = int(window * (1 - compaction_config.safety_margin))
+                threshold = int(available * compaction_config.threshold_ratio)
+            if compaction_config.soft_threshold_tokens and compaction_config.soft_threshold_tokens > 0:
+                threshold = min(threshold, compaction_config.soft_threshold_tokens)
+            return threshold
+
+        async def _compact_working_in_loop(
+            current_messages: list[dict[str, Any]],
+            *,
+            keep_recent: int,
+            forced: bool,
+        ) -> tuple[list[dict[str, Any]], bool]:
+            compactor_factory = getattr(self._agent, "_smart_compactor", None)
+            if not callable(compactor_factory):
+                return current_messages, False
+            compactor = compactor_factory(
+                llm_client,
+                model,
+                config=compaction_config,
+                model_config=model_config,
+                provider_id=provider_id,
+                base_url=base_url,
+            )
+            compact_fn = getattr(compactor, "compact_working_messages", None)
+            if not callable(compact_fn):
+                return current_messages, False
+            status.update(f"[bold]Agent {self._agent.name}[/bold] compacting mid-turn context...")
+            new_messages, compact_result = await asyncio.to_thread(
+                compact_fn,
+                current_messages,
+                keep_recent_tokens=keep_recent,
+            )
+            if (
+                compact_result.messages_removed <= 0
+                or compact_result.compacted_tokens >= compact_result.original_tokens
+            ):
+                return current_messages, False
+            reset_fn = getattr(self._agent, "reset_cache_baseline", None)
+            if callable(reset_fn):
+                reset_fn()
+            self._agent._emit_event(
+                "context.compacted",
+                {
+                    "input_tokens": compact_result.original_tokens,
+                    "output_tokens": compact_result.compacted_tokens,
+                    "mid_turn": True,
+                    "forced": forced,
+                },
+            )
+            return new_messages, True
+
+        def _record_usage(response: Any, est_tokens: int, window: int) -> None:
+            try:
+                self._agent._record_llm_usage(response, est_tokens, window, model=model)
+            except TypeError:
+                self._agent._record_llm_usage(response, est_tokens, window)
+
+        context_window, window_authoritative = _current_context_window()
+        overflow_recovery_attempted = False
 
         for step in range(max_steps):
             self._agent.step_count = step + 1
@@ -254,17 +352,102 @@ class ToolLoop:
                 stream_callback = _stream_callback
                 reasoning_callback = _reasoning_callback
 
-            messages = self._agent._fit_tool_context(messages, tools, input_token_budget)
+            context_window, window_authoritative = _current_context_window()
+            # Keep history strictly append-only during normal tool steps so
+            # provider prompt caches stay warm. Only compact proactively when
+            # live occupancy actually crosses the compaction threshold.
+            if step > 0:
+                live_tokens, has_api_usage = _live_tokens(messages, tools)
+                threshold = _mid_loop_threshold(context_window, has_api_usage=has_api_usage)
+                if live_tokens > threshold and live_tokens >= compaction_config.min_tokens_to_compact:
+                    messages, _compacted = await _compact_working_in_loop(
+                        messages,
+                        keep_recent=compaction_config.keep_recent_tokens,
+                        forced=False,
+                    )
+
             estimated_input_tokens = estimate_request_tokens(messages, tools)
-            try:
-                resp = await self._agent._call_llm(
+
+            def _prepare_outbound_messages(
+                request_messages: list[dict[str, Any]],
+            ) -> list[dict[str, Any]]:
+                if not reasoning_echo:
+                    return request_messages
+                prepared: list[dict[str, Any]] = []
+                for msg in request_messages:
+                    if msg.get("role") == "assistant" and not str(msg.get("reasoning_content") or "").strip():
+                        patched = dict(msg)
+                        content_str = str(msg.get("content") or "")
+                        patched["reasoning_content"] = (
+                            "[Compacted summary of earlier conversation turns.]"
+                            if content_str.startswith("[Previous ")
+                            else "[Earlier assistant response.]"
+                        )
+                        prepared.append(patched)
+                    else:
+                        prepared.append(msg)
+                return prepared
+
+            async def _invoke_llm(
+                request_messages: list[dict[str, Any]],
+                *,
+                s_cb: Any = stream_callback,
+                r_cb: Any = reasoning_callback,
+            ) -> Any:
+                return await self._agent._call_llm(
                     llm_client,
-                    messages=messages,
+                    messages=_prepare_outbound_messages(request_messages),
                     tools=tools,
-                    stream_callback=stream_callback,
-                    reasoning_callback=reasoning_callback,
+                    stream_callback=s_cb,
+                    reasoning_callback=r_cb,
                     cfg=cfg.chat,
+                    prompt_cache_key=self._agent.session_id,
                 )
+
+            try:
+                resp = await _invoke_llm(messages)
+            except ContextOverflowError as overflow_err:
+                if overflow_err.partial_output or overflow_recovery_attempted or step == 0:
+                    raise
+                overflow_recovery_attempted = True
+                context_window, window_authoritative = _current_context_window()
+                logger.warning(
+                    "Mid-turn context overflow (%s); attempting single compact-and-retry recovery",
+                    overflow_err,
+                )
+                compacted_messages, did_compact = await _compact_working_in_loop(
+                    messages,
+                    keep_recent=max(0, compaction_config.keep_recent_tokens // 2),
+                    forced=True,
+                )
+                if did_compact:
+                    messages = compacted_messages
+                else:
+                    # Last-resort emergency trim if a single huge tool result
+                    # cannot be split into compactable units.
+                    emergency_budget = max(1024, int(context_window * 0.7))
+                    trimmed = self._agent._fit_tool_context(messages, tools, emergency_budget)
+                    if estimate_request_tokens(trimmed, tools) >= estimated_input_tokens:
+                        raise
+                    messages = trimmed
+                    reset_fn = getattr(self._agent, "reset_cache_baseline", None)
+                    if callable(reset_fn):
+                        reset_fn()
+                self._agent._emit_event(
+                    "context.overflow_recovered",
+                    {
+                        "scope": "tool_loop",
+                        "step": self._agent.step_count,
+                        "context_window": context_window,
+                        "reported_context_window": overflow_err.reported_context_window,
+                    },
+                )
+                estimated_input_tokens = estimate_request_tokens(messages, tools)
+                try:
+                    resp = await _invoke_llm(messages)
+                except ContextOverflowError:
+                    logger.error("Mid-turn context overflow recovery failed after one compact-and-retry attempt")
+                    raise
             except Exception as call_error:
                 if isinstance(call_error, ProviderError) and call_error.partial_output:
                     raise
@@ -274,21 +457,38 @@ class ToolLoop:
                     "Provider rejected tool-call history (%s); repairing pairing and retrying once",
                     call_error,
                 )
-                messages = self._agent._fit_tool_context(
-                    self._agent._repair_tool_call_pairing(messages),
-                    tools,
-                    input_token_budget,
-                )
+                messages = self._agent._repair_tool_call_pairing(messages)
                 estimated_input_tokens = estimate_request_tokens(messages, tools)
-                resp = await self._agent._call_llm(
-                    llm_client,
-                    messages=messages,
-                    tools=tools,
-                    stream_callback=stream_callback,
-                    reasoning_callback=reasoning_callback,
-                    cfg=cfg.chat,
+                resp = await _invoke_llm(messages)
+
+            # Detect silent context overflow (provider returned HTTP 200 with
+            # prompt_tokens > context_window or empty truncated response at cap).
+            if (
+                not overflow_recovery_attempted
+                and step > 0
+                and is_silent_context_overflow(resp, context_window, authoritative_window=window_authoritative)
+            ):
+                overflow_recovery_attempted = True
+                logger.warning("Silent context overflow detected; compacting mid-turn and retrying once")
+                compacted_messages, did_compact = await _compact_working_in_loop(
+                    messages,
+                    keep_recent=max(0, compaction_config.keep_recent_tokens // 2),
+                    forced=True,
                 )
-            self._agent._record_llm_usage(resp, estimated_input_tokens, context_window)
+                if did_compact:
+                    messages = compacted_messages
+                    self._agent._emit_event(
+                        "context.overflow_recovered",
+                        {
+                            "scope": "tool_loop_silent",
+                            "step": self._agent.step_count,
+                            "context_window": context_window,
+                        },
+                    )
+                    estimated_input_tokens = estimate_request_tokens(messages, tools)
+                    resp = await _invoke_llm(messages)
+
+            _record_usage(resp, estimated_input_tokens, context_window)
             _record_step_reasoning(resp)
 
             if resp.tool_calls:
@@ -359,14 +559,14 @@ class ToolLoop:
                     )
                     # Get a final response from the LLM with the current messages
                     try:
-                        messages = self._agent._fit_tool_context(messages, [], input_token_budget)
                         estimated_input_tokens = estimate_request_tokens(messages)
                         final_resp = await self._agent._call_llm(
                             llm_client,
                             messages=messages,
                             cfg=cfg.chat,
+                            prompt_cache_key=self._agent.session_id,
                         )
-                        self._agent._record_llm_usage(final_resp, estimated_input_tokens, context_window)
+                        _record_usage(final_resp, estimated_input_tokens, context_window)
                         _record_step_reasoning(final_resp)
                         final_text = apply_truncation_notice(
                             final_resp.content or "",
