@@ -7,9 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0] — 2026-12-23
+
 ### Added
 
-- **Gateway-aware context window discovery, reactive overflow self-healing, and cache-preserving compaction**:
+- **Gateway-aware context window discovery, reactive overflow self-healing, and cache-preserving
+  compaction** ([#121](https://github.com/tao12345666333/ankaloop/pull/121)):
   - **Gateway `/models` discovery & model ID normalization**: Custom OpenAI-compatible gateways are
     probed once per base URL (`GET /models`, cached with negative caching on failure) to read
     declared `context_window`/`context_length`/`max_output_tokens`, while `models_db` strips
@@ -37,7 +40,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     adds Anthropic `cache_control` breakpoints and OpenAI `prompt_cache_key`, while session usage
     tracks `cache_hit_rate` and `total_cache_missed_tokens`.
 
-- **Context.dev is a third built-in provider for `web_search` and `web_fetch`**: Context.dev
+- **Context.dev is a third built-in provider for `web_search` and `web_fetch`**
+  ([#118](https://github.com/tao12345666333/ankaloop/pull/118)): Context.dev
   serves search and scrape without an account, so it joins Exa and Firecrawl as a keyless
   option. `auto` now tries Exa, then Firecrawl, then Context.dev, and only reports failure when
   all three fail instead of stopping at the second; `backend="context.dev"` pins it. Keyless
@@ -749,7 +753,8 @@ First release under the **AnkaLoop** name (formerly AMCP).
 
 - Initial public release: core agent engine, built-in tools (`read_file`, `grep`, `bash`, `write_file`), TOML configuration, CLI interface, and Dockerfile.
 
-[Unreleased]: https://github.com/tao12345666333/ankaloop/compare/v0.18.8...HEAD
+[Unreleased]: https://github.com/tao12345666333/ankaloop/compare/v0.19.0...HEAD
+[0.19.0]: https://github.com/tao12345666333/ankaloop/compare/v0.18.8...v0.19.0
 [0.18.8]: https://github.com/tao12345666333/ankaloop/compare/v0.18.7...v0.18.8
 [0.18.7]: https://github.com/tao12345666333/ankaloop/compare/v0.18.6...v0.18.7
 [0.18.6]: https://github.com/tao12345666333/ankaloop/compare/v0.18.5...v0.18.6
