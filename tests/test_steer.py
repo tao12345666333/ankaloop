@@ -14,7 +14,7 @@ from ankaloop.tools import create_default_tool_registry
 
 
 def _config() -> AnkaloopConfig:
-    return AnkaloopConfig(servers={}, chat=ChatConfig(model="test-model"))
+    return AnkaloopConfig(servers={}, chat=ChatConfig(model="test-model", api_key="test-key"))
 
 
 @pytest.mark.asyncio
@@ -24,6 +24,7 @@ async def test_steer_preserves_tool_results_and_persists_in_fifo_order(tmp_path:
         patch("ankaloop.agent.load_config", return_value=_config()),
         patch("ankaloop.agent.get_memory_manager"),
         patch("ankaloop.agent.get_transcript_store"),
+        patch("ankaloop.turn_service.TurnService._maybe_discover_gateway_metadata"),
     ):
         agent = Agent(session_id="steered-turn")
         agent.tool_registry.register(create_default_tool_registry(enable_task=False).get_tool("think"))
