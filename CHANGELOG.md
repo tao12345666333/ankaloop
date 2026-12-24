@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add thread-safe steering of active turns at LLM request boundaries, including durable user-message
+  history and ordered delivery of multiple instructions.
+
 ## [0.19.0] — 2026-12-23
 
 ### Added

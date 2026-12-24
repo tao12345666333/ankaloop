@@ -6,7 +6,9 @@ import asyncio
 import contextlib
 import logging
 import random
+import threading
 import uuid
+from collections import deque
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import replace
@@ -266,6 +268,9 @@ class Agent:
         self._pinned_tool_names: set[str] = set()
         self._injected_skill_names: set[str] = set()
         self._pending_memory_review_tasks: set[asyncio.Task[None]] = set()
+        self._steer_lock = threading.Lock()
+        self._pending_steers: deque[str] = deque()
+        self._steer_turn_id: str | None = None
         self._lifecycle_lock = asyncio.Lock()
         self._closed = False
         self._close_complete = False
@@ -1009,6 +1014,7 @@ class Agent:
 
     async def _process_turn_request(self, request: TurnRequest) -> TurnOutput:
         self.execution_context["turn_id"] = request.id
+        self._activate_steering(request.id)
         handle = self._runtime.active_turn
         span_attributes: dict[str, Any] = {
             sc.ANKALOOP_TURN_PRIORITY: request.priority.name.lower(),
@@ -1052,6 +1058,7 @@ class Agent:
                 self.current_turn_reasoning_parts = []
                 return TurnOutput(response=response, reasoning_content=reasoning)
             finally:
+                self._deactivate_steering(request.id)
                 set_attributes(
                     span,
                     {
@@ -1360,6 +1367,37 @@ class Agent:
     def queued_count(self) -> int:
         """Get the number of queued messages for this session."""
         return self._runtime.queued_count
+
+    def steer(self, message: str) -> bool:
+        """Queue an instruction for the active turn's next LLM request.
+
+        Return ``False`` when no turn is active. The caller's thread and the
+        agent event loop exchange messages only under the steering lock.
+        """
+        if not message.strip():
+            raise ValueError("Steer message must not be empty")
+        with self._steer_lock:
+            if self._steer_turn_id is None:
+                return False
+            self._pending_steers.append(message)
+            return True
+
+    def _drain_steers(self) -> list[dict[str, str]]:
+        """Take all currently queued steers for the active tool loop."""
+        with self._steer_lock:
+            messages = [{"role": "user", "content": message} for message in self._pending_steers]
+            self._pending_steers.clear()
+            return messages
+
+    def _activate_steering(self, turn_id: str) -> None:
+        with self._steer_lock:
+            self._steer_turn_id = turn_id
+
+    def _deactivate_steering(self, turn_id: str) -> None:
+        with self._steer_lock:
+            if self._steer_turn_id == turn_id:
+                self._steer_turn_id = None
+                self._pending_steers.clear()
 
     def has_pending_work(self, *, excluding: TurnHandle | None = None) -> bool:
         """Return whether this session has other active or queued work."""

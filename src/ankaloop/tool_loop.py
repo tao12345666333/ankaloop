@@ -368,6 +368,12 @@ class ToolLoop:
 
             estimated_input_tokens = estimate_request_tokens(messages, tools)
 
+            # A tool batch has finished and the next provider request has not
+            # started, so new instructions can join the conversation safely.
+            for steer_message in self._agent._drain_steers():
+                append_canonical(steer_message)
+                self._agent._emit_event("message.steered", {"content": steer_message["content"]})
+
             def _prepare_outbound_messages(
                 request_messages: list[dict[str, Any]],
             ) -> list[dict[str, Any]]:

@@ -53,6 +53,27 @@ ANKALOOP_PROGRAM_STATUS=0 anka
 To give the entry a custom name and icon in Herdr, register the `ankaloop` program in
 `~/.config/herdr-app/programs.json`. One-shot runs (`--once`) do not report a status.
 
+## Steering an active turn
+
+The runtime offers three distinct ways to handle new user input:
+
+- **Queue** waits for the current turn to finish, then starts a new turn.
+- **Cancel** aborts the current turn and rolls back its uncommitted conversation state.
+- **Steer** adds an instruction to the active turn without restarting it.
+
+Call `agent.steer(message)` from the thread or task controlling the agent. It returns `True` when
+accepted, or `False` when no turn is active. Accepted instructions are delivered in FIFO order as
+user messages immediately before the next LLM request, after the preceding tool batch has finished.
+Existing tool calls and results remain in context, and delivered instructions are persisted with
+the completed turn. Empty messages raise `ValueError`.
+
+```python
+accepted = agent.steer("Use pytest instead of unittest")
+```
+
+Steering does not interrupt an in-flight LLM request or tool call. Transports and user interfaces
+can build on this runtime API; no separate UI command is required.
+
 ## For Contributors
 
 ### 1. Clone and Setup
