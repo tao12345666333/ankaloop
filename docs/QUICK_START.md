@@ -71,6 +71,12 @@ the completed turn. Empty messages raise `ValueError`.
 accepted = agent.steer("Use pytest instead of unittest")
 ```
 
+An instruction that arrives after the turn's last LLM request (for example while the final answer
+is in flight) starts a follow-up turn with the instruction as its user message, so an accepted
+steer is never dropped; the original turn completes with its own response first. Instructions
+still queued when a turn fails or is cancelled are reported with a `message.steer_undelivered`
+event instead of being discarded silently.
+
 Steering does not interrupt an in-flight LLM request or tool call. Transports and user interfaces
 can build on this runtime API; no separate UI command is required.
 

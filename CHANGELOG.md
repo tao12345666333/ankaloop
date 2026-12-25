@@ -10,7 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Add thread-safe steering of active turns at LLM request boundaries, including durable user-message
-  history and ordered delivery of multiple instructions.
+  history and ordered delivery of multiple instructions. Instructions accepted after a turn's last
+  LLM request start a follow-up turn instead of being dropped, and failed or cancelled turns report
+  undelivered instructions with a `message.steer_undelivered` event.
 
 ## [0.19.0] — 2026-12-23
 

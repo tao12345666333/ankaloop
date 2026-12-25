@@ -97,6 +97,12 @@ class ToolLoop:
                 return_message_delta=True,
                 cfg=cfg,
             )
+        except BaseException:
+            # The provider request that carried steered instructions failed
+            # before any response: put them back so the caller's retry (or the
+            # next turn) delivers them instead of losing them.
+            self._agent._requeue_inflight_steers()
+            raise
         finally:
             # The client is recreated every turn, and callers typically run each
             # turn on its own event loop (asyncio.run per prompt). Close it here,
@@ -353,6 +359,19 @@ class ToolLoop:
                 reasoning_callback = _reasoning_callback
 
             context_window, window_authoritative = _current_context_window()
+
+            # A tool batch has finished and the next provider request has not
+            # started, so new instructions can join the conversation safely.
+            # While a truncated answer is being continued, the buffered chunks
+            # were generated before any steer that arrived during them: keep
+            # the instruction queued so canonical history stays in order.
+            steered_this_step: list[str] = []
+            if not partial_answer_parts:
+                for steer_message in self._agent._drain_steers():
+                    append_canonical(steer_message)
+                    steered_this_step.append(str(steer_message["content"]))
+                self._agent._mark_steers_inflight(steered_this_step)
+
             # Keep history strictly append-only during normal tool steps so
             # provider prompt caches stay warm. Only compact proactively when
             # live occupancy actually crosses the compaction threshold.
@@ -367,12 +386,6 @@ class ToolLoop:
                     )
 
             estimated_input_tokens = estimate_request_tokens(messages, tools)
-
-            # A tool batch has finished and the next provider request has not
-            # started, so new instructions can join the conversation safely.
-            for steer_message in self._agent._drain_steers():
-                append_canonical(steer_message)
-                self._agent._emit_event("message.steered", {"content": steer_message["content"]})
 
             def _prepare_outbound_messages(
                 request_messages: list[dict[str, Any]],
@@ -466,6 +479,12 @@ class ToolLoop:
                 messages = self._agent._repair_tool_call_pairing(messages)
                 estimated_input_tokens = estimate_request_tokens(messages, tools)
                 resp = await _invoke_llm(messages)
+
+            # The provider answered this request: its steered instructions
+            # reached the model and belong to the turn.
+            for content in steered_this_step:
+                self._agent._emit_event("message.steered", {"content": content})
+            self._agent._clear_inflight_steers()
 
             # Detect silent context overflow (provider returned HTTP 200 with
             # prompt_tokens > context_window or empty truncated response at cap).
@@ -563,6 +582,14 @@ class ToolLoop:
                             "content": f"You have already called the following tools too many times: {', '.join(limited_tools)}. Please analyze the information you have and provide your response without calling these tools again.",
                         }
                     )
+                    # Instructions queued during this step join the forced final
+                    # request: this branch ends the turn, so a steer left in the
+                    # queue would never meet another LLM request.
+                    forced_steers: list[str] = []
+                    for steer_message in self._agent._drain_steers():
+                        append_canonical(steer_message)
+                        forced_steers.append(str(steer_message["content"]))
+                    self._agent._mark_steers_inflight(forced_steers)
                     # Get a final response from the LLM with the current messages
                     try:
                         estimated_input_tokens = estimate_request_tokens(messages)
@@ -572,6 +599,9 @@ class ToolLoop:
                             cfg=cfg.chat,
                             prompt_cache_key=self._agent.session_id,
                         )
+                        for content in forced_steers:
+                            self._agent._emit_event("message.steered", {"content": content})
+                        self._agent._clear_inflight_steers()
                         _record_usage(final_resp, estimated_input_tokens, context_window)
                         _record_step_reasoning(final_resp)
                         final_text = apply_truncation_notice(

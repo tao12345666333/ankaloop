@@ -271,6 +271,7 @@ class Agent:
         self._steer_lock = threading.Lock()
         self._pending_steers: deque[str] = deque()
         self._steer_turn_id: str | None = None
+        self._inflight_steers: list[str] = []
         self._lifecycle_lock = asyncio.Lock()
         self._closed = False
         self._close_complete = False
@@ -1014,7 +1015,6 @@ class Agent:
 
     async def _process_turn_request(self, request: TurnRequest) -> TurnOutput:
         self.execution_context["turn_id"] = request.id
-        self._activate_steering(request.id)
         handle = self._runtime.active_turn
         span_attributes: dict[str, Any] = {
             sc.ANKALOOP_TURN_PRIORITY: request.priority.name.lower(),
@@ -1045,7 +1045,9 @@ class Agent:
                 self.execution_context.pop("trace_id", None)
             else:
                 self.execution_context["trace_id"] = trace_id
+            completed = False
             try:
+                self._activate_steering(request.id)
                 response = await self._process_message(
                     request.prompt,
                     request.work_dir,
@@ -1056,9 +1058,10 @@ class Agent:
                 # turn result; empty when reasoning folded into the response.
                 reasoning = "".join(self.current_turn_reasoning_parts) or None
                 self.current_turn_reasoning_parts = []
+                completed = True
                 return TurnOutput(response=response, reasoning_content=reasoning)
             finally:
-                self._deactivate_steering(request.id)
+                leftover_steers = self._deactivate_steering(request.id)
                 set_attributes(
                     span,
                     {
@@ -1069,6 +1072,54 @@ class Agent:
                         sc.ANKALOOP_CONTEXT_WINDOW: self.last_context_window,
                     },
                 )
+                if leftover_steers:
+                    await self._settle_leftover_steers(request, leftover_steers, completed=completed)
+
+    async def _settle_leftover_steers(
+        self,
+        request: TurnRequest,
+        steers: list[str],
+        *,
+        completed: bool,
+    ) -> None:
+        """Deliver instructions accepted after the turn's last LLM request.
+
+        A completed turn hands them to a follow-up turn so an accepted steer is
+        never lost. A failed or cancelled turn has no model work to join: the
+        instructions are reported as undelivered instead of silently dropped.
+        """
+        if not completed:
+            self._emit_event(
+                "message.steer_undelivered",
+                {"contents": steers, "count": len(steers)},
+            )
+            return
+        try:
+            await self._queue_steer_followup(request, steers)
+        except Exception as exc:
+            logger.warning("Steering follow-up turn could not be started: %s", exc)
+            self._emit_event(
+                "message.steer_undelivered",
+                {"contents": steers, "count": len(steers), "error": str(exc)},
+            )
+
+    async def _queue_steer_followup(self, request: TurnRequest, steers: list[str]) -> None:
+        """Start a follow-up turn for instructions that arrived too late to fold in."""
+        current = self._runtime.active_turn
+        handle = await self.services.session_service.submit(
+            self,
+            "\n\n".join(steers),
+            work_dir=request.work_dir,
+            stream=request.stream,
+            show_progress=request.show_progress,
+            priority=request.priority,
+        )
+        if current is not None and current is not handle:
+            handle.inherit_event_callbacks(current)
+        self._emit_event(
+            "message.steer_followup",
+            {"turn_id": handle.id, "contents": steers, "count": len(steers)},
+        )
 
     def _on_runtime_event(self, event: str, handle: TurnHandle) -> None:
         data: dict[str, Any] = {
@@ -1389,15 +1440,49 @@ class Agent:
             self._pending_steers.clear()
             return messages
 
+    def _requeue_steers(self, messages: list[str]) -> None:
+        """Return drained instructions to the front of the queue in order.
+
+        Used when the provider request that carried them never produced a
+        response, so they were never delivered to the model.
+        """
+        if not messages:
+            return
+        with self._steer_lock:
+            for message in reversed(messages):
+                self._pending_steers.appendleft(message)
+
+    def _mark_steers_inflight(self, messages: list[str]) -> None:
+        """Record instructions carried by the provider request about to be sent."""
+        with self._steer_lock:
+            self._inflight_steers = list(messages)
+
+    def _clear_inflight_steers(self) -> None:
+        """The provider answered: the in-flight instructions reached the model."""
+        with self._steer_lock:
+            self._inflight_steers = []
+
+    def _requeue_inflight_steers(self) -> None:
+        """Return unconfirmed in-flight instructions to the queue in order."""
+        with self._steer_lock:
+            for message in reversed(self._inflight_steers):
+                self._pending_steers.appendleft(message)
+            self._inflight_steers = []
+
     def _activate_steering(self, turn_id: str) -> None:
         with self._steer_lock:
             self._steer_turn_id = turn_id
 
-    def _deactivate_steering(self, turn_id: str) -> None:
+    def _deactivate_steering(self, turn_id: str) -> list[str]:
+        """Detach the active turn and return instructions it never delivered."""
         with self._steer_lock:
             if self._steer_turn_id == turn_id:
                 self._steer_turn_id = None
+                leftovers = list(self._pending_steers) + self._inflight_steers
                 self._pending_steers.clear()
+                self._inflight_steers = []
+                return leftovers
+            return []
 
     def has_pending_work(self, *, excluding: TurnHandle | None = None) -> bool:
         """Return whether this session has other active or queued work."""
