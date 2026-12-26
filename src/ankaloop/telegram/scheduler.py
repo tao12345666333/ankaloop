@@ -522,8 +522,11 @@ class AssistantScheduler:
                 await self._notify(f"❌ Scheduled skill *{skill.name}* failed. Check logs for details.")
             return
 
-        if trigger.notify and result:
-            await self._notify(f"📋 Scheduled skill *{skill.name}*:\n{result[:3000]}")
+        text = str(result or "").strip()
+        if not text or text.startswith(SILENT_MARKER):
+            return
+        if trigger.notify:
+            await self._notify(f"📋 Scheduled skill *{skill.name}*:\n{text[:3000]}")
 
     async def _notify(self, text: str) -> None:
         """Send a notification, handling both sync and async callables."""
