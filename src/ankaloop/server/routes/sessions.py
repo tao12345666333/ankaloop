@@ -23,6 +23,7 @@ from ..models import (
     Session,
     SessionListResponse,
     SessionStatus,
+    SteerRequest,
 )
 from ..session_manager import (
     MaxSessionsReachedError,
@@ -371,6 +372,24 @@ async def send_prompt_stream(session_id: str, request: PromptRequest) -> Streami
             "X-Session-ID": session_id,
         },
     )
+
+
+@router.post("/{session_id}/steer")
+async def steer_session(session_id: str, request: SteerRequest) -> dict:
+    """Queue an instruction for the active turn's next LLM request."""
+    if not request.content.strip():
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "Steer message must not be empty", "code": "EMPTY_STEER"},
+        )
+    try:
+        session = await get_session_manager().get_session(session_id)
+    except SessionNotFoundError:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": f"Session not found: {session_id}", "code": "SESSION_NOT_FOUND"},
+        ) from None
+    return {"session_id": session_id, "accepted": session.agent.steer(request.content)}
 
 
 @router.post("/{session_id}/cancel")

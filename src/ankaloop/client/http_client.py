@@ -495,6 +495,17 @@ class HTTPClient(BaseClient):
             json_data={"force": force},
         )
 
+    async def steer(self, session_id: str, content: str) -> bool:
+        """Queue an instruction for a session's active turn.
+
+        Returns ``False`` when the session has no active turn. Empty input is
+        rejected locally with the same contract as ``Agent.steer()``.
+        """
+        if not content.strip():
+            raise ValueError("Steer message must not be empty")
+        response = await self._request("POST", f"/sessions/{session_id}/steer", json_data={"content": content})
+        return bool(response["accepted"])
+
     # =========================================================================
     # Tools & Agents
     # =========================================================================

@@ -80,6 +80,12 @@ event instead of being discarded silently.
 Steering does not interrupt an in-flight LLM request or tool call. Transports and user interfaces
 can build on this runtime API; no separate UI command is required.
 
+For a remote `anka serve` session, use `POST /api/v1/sessions/{session_id}/steer` with
+`{"content": "..."}`. The response contains `accepted: true` when an active turn accepted the
+instruction, or `accepted: false` when no turn is active. Empty instructions return **400**
+(`EMPTY_STEER`), and an unknown session returns **404** (`SESSION_NOT_FOUND`). The Python
+`HTTPClient.steer(session_id, content)` method returns the same acceptance boolean.
+
 ## For Contributors
 
 ### 1. Clone and Setup

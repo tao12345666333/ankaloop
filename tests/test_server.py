@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 from fastapi.testclient import TestClient
@@ -197,6 +197,27 @@ class TestSessionEndpoints:
         assert response.status_code == 200
         data = response.json()
         assert data["id"] == session_id
+
+    def test_steer_active_turn(self, client):
+        create_resp = client.post("/api/v1/sessions", json={"cwd": "/tmp"})
+        session_id = create_resp.json()["id"]
+        managed = asyncio.run(get_session_manager().get_session(session_id))
+        managed.agent.steer = MagicMock(side_effect=[True, False])
+
+        accepted = client.post(f"/api/v1/sessions/{session_id}/steer", json={"content": "focus"})
+        rejected = client.post(f"/api/v1/sessions/{session_id}/steer", json={"content": "later"})
+
+        assert accepted.json() == {"session_id": session_id, "accepted": True}
+        assert rejected.json() == {"session_id": session_id, "accepted": False}
+        assert managed.agent.steer.call_args_list == [call("focus"), call("later")]
+
+    def test_steer_rejects_empty_content_and_unknown_session(self, client):
+        response = client.post("/api/v1/sessions/missing/steer", json={"content": "focus"})
+        assert response.status_code == 404
+        assert response.json()["detail"]["code"] == "SESSION_NOT_FOUND"
+        response = client.post("/api/v1/sessions/missing/steer", json={"content": "  "})
+        assert response.status_code == 400
+        assert response.json()["detail"]["code"] == "EMPTY_STEER"
 
     def test_get_nonexistent_session(self, client):
         """Test getting a nonexistent session returns 404."""
