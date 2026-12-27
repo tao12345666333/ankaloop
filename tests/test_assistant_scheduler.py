@@ -130,6 +130,33 @@ async def test_trigger_due():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("result", "should_notify"),
+    [
+        ("[SILENT]", False),
+        ("", False),
+        ("   ", False),
+        ("normal text", True),
+        ("[SILENT] nothing to report", False),
+    ],
+)
+async def test_trigger_silent_results_not_forwarded(result, should_notify):
+    """Silent and empty results should not produce Telegram notifications."""
+    factory = _make_agent_factory()
+    factory.return_value.run = AsyncMock(return_value=result)
+    notification = AsyncMock()
+    scheduler = _make_scheduler(agent_factory=factory, send_notification=notification)
+    skill = scheduler._skill_manager.get_triggered_skills()[0]
+
+    await scheduler._execute_trigger(skill, skill.triggers[0], "heartbeat:0")
+
+    if should_notify:
+        notification.assert_awaited_once_with("📋 Scheduled skill *heartbeat*:\nnormal text")
+    else:
+        notification.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_trigger_notify_false():
     """When notify=False, no notification should be sent."""
     factory = _make_agent_factory()
