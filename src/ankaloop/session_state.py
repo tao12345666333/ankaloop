@@ -230,6 +230,9 @@ def _validate_complete_turn(messages: list[dict[str, Any]]) -> None:
 
     index = 1
     while index < len(messages) - 1:
+        if messages[index].get("role") == "user":
+            index += 1
+            continue
         assistant = messages[index]
         calls = assistant.get("tool_calls") if assistant.get("role") == "assistant" else None
         if not isinstance(calls, list) or not calls:

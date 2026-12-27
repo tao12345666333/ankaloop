@@ -381,6 +381,16 @@ class TurnHandle:
         """Observe future lifecycle transitions without consuming the event queue."""
         self._event_callbacks.append(callback)
 
+    def inherit_event_callbacks(self, source: TurnHandle) -> None:
+        """Observe future transitions with another turn's event callbacks.
+
+        Used for follow-up turns the runtime starts for the active turn (a
+        steer that arrived after the last request), so session observers
+        attached to the original turn keep projecting status.
+        """
+        for callback in source._event_callbacks:
+            self._event_callbacks.append(callback)
+
     def subscribe(self, *, max_bytes: int = DEFAULT_TURN_STREAM_BYTES) -> TurnEventQueue:
         """Subscribe to output produced after this call."""
         queue = TurnEventQueue(self.id, max_bytes=max_bytes)
