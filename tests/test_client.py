@@ -120,6 +120,34 @@ class TestResponseChunk:
 # ============================================================================
 
 
+class TestHTTPSteering:
+    @pytest.mark.asyncio
+    async def test_steer_returns_acceptance_and_posts_content(self):
+        client = HTTPClient("http://localhost:8080")
+        client._client = MagicMock()
+        client._client.request = AsyncMock(
+            return_value=httpx.Response(
+                200, json={"session_id": "s1", "accepted": True}, request=httpx.Request("POST", "http://x")
+            )
+        )
+        assert await client.steer("s1", "focus") is True
+        client._client.request.assert_awaited_once_with(
+            "POST",
+            "http://localhost:8080/api/v1/sessions/s1/steer",
+            json={"content": "focus"},
+            params=None,
+            timeout=30.0,
+        )
+
+    @pytest.mark.asyncio
+    async def test_steer_rejects_empty_input_without_request(self):
+        client = HTTPClient("http://localhost:8080")
+        client._client = MagicMock()
+        with pytest.raises(ValueError):
+            await client.steer("s1", " ")
+        client._client.request.assert_not_called()
+
+
 class TestAnkaloopClient:
     """Test AnkaloopClient class."""
 

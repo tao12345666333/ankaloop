@@ -106,6 +106,12 @@ class CancelRequest(BaseModel):
     force: bool = Field(default=False, description="Force cancellation")
 
 
+class SteerRequest(BaseModel):
+    """Request to steer the active turn without starting another one."""
+
+    content: str = Field(..., description="Instruction for the active turn")
+
+
 # ============================================================================
 # Response Models
 # ============================================================================
