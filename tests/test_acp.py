@@ -351,6 +351,9 @@ def test_prompt_streams_text_reasoning_and_tools(
     assert response.stop_reason == "end_turn"
     assert response.usage is not None
     assert (response.usage.input_tokens, response.usage.output_tokens) == (10, 5)
+    # T3 Code still reads usage from the prompt result on SDK 1.2.
+    payload = response.model_dump(mode="json", by_alias=True, exclude_none=True)
+    assert payload["usage"] == {"totalTokens": 15, "inputTokens": 10, "outputTokens": 5}
     assert isinstance(updates[0], AgentThoughtChunk)
     assert updates[0].content.text == "thinking"  # type: ignore[union-attr]
     assert isinstance(updates[1], AgentMessageChunk)

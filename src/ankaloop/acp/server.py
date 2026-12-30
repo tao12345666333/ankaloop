@@ -138,6 +138,27 @@ class _SessionRecord:
     reasoning_effort: str | None = None
 
 
+class _PromptResponse(PromptResponse):
+    """Prompt response that keeps ``usage`` for clients on older SDKs.
+
+    ``agent-client-protocol`` 1.2 removed ``PromptResponse.usage`` in favor of
+    ``usage_update.cumulativeUsage``. Clients such as T3 Code 0.1.x still read
+    ``usage`` from the prompt result, while newer clients ignore the field.
+    """
+
+    usage: Usage | None = None
+
+    def model_dump(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        data = super().model_dump(*args, **kwargs)
+        if self.usage is not None:
+            data["usage"] = self.usage.model_dump(
+                mode=kwargs.get("mode", "json"),
+                by_alias=kwargs.get("by_alias", True),
+                exclude_none=True,
+            )
+        return data
+
+
 class _TurnStream:
     """Translate one turn's runtime events into ACP session updates."""
 
@@ -339,10 +360,12 @@ class ACPSessionAgent(Agent):  # type: ignore[abstract]
         cwd: str,
         additional_directories: list[str] | None = None,
         mcp_servers: Any = None,
+        system_prompt: Any = None,
+        config_options: Any = None,
         **kwargs: Any,
     ) -> NewSessionResponse:
         """Create an embedded session in the client's working directory."""
-        del additional_directories, mcp_servers, kwargs
+        del additional_directories, mcp_servers, system_prompt, config_options, kwargs
         session_id = uuid4().hex
         resolved_cwd = _normalize(cwd)
         await self._client.connect()
@@ -358,10 +381,12 @@ class ACPSessionAgent(Agent):  # type: ignore[abstract]
         session_id: str,
         mcp_servers: Any = None,
         additional_directories: list[str] | None = None,
+        system_prompt: Any = None,
+        config_options: Any = None,
         **kwargs: Any,
     ) -> LoadSessionResponse | None:
         """Reattach to a stored session and replay its history to the client."""
-        del mcp_servers, additional_directories, kwargs
+        del mcp_servers, additional_directories, system_prompt, config_options, kwargs
         if not await self._attach(session_id, cwd):
             raise RequestError.resource_not_found(f"session {session_id}")
         await self._replay_history(session_id, self._client._sessions[session_id].agent.conversation_history)
@@ -416,10 +441,14 @@ class ACPSessionAgent(Agent):  # type: ignore[abstract]
                 )
 
     async def list_sessions(
-        self, cwd: str | None = None, cursor: str | None = None, **kwargs: Any
+        self,
+        cwd: str | None = None,
+        cursor: str | None = None,
+        archived: Any = None,
+        **kwargs: Any,
     ) -> ListSessionsResponse:
         """List ACP sessions that still have a stored transcript."""
-        del cursor, kwargs
+        del cursor, archived, kwargs
         # Other server processes may have recorded sessions since startup.
         for session_id, record in _load_session_meta().items():
             current = self._sessions.get(session_id)
@@ -492,18 +521,18 @@ class ACPSessionAgent(Agent):  # type: ignore[abstract]
                 await _finish(relay)
                 raise
             await _drain(relay)
-            return PromptResponse(stop_reason="cancelled", usage=stream.usage)
+            return _PromptResponse(stop_reason="cancelled", usage=stream.usage)
         except Exception as exc:
             logger.info("ACP turn failed for session %s: %s", session_id, exc)
             await _drain(relay)
             await self.send_update(session_id, AgentMessageChunk(content=TextContentBlock(text=f"\nError: {exc}")))
-            return PromptResponse(stop_reason="refusal", usage=stream.usage)
+            return _PromptResponse(stop_reason="refusal", usage=stream.usage)
         finally:
             self._active.pop(session_id, None)
         await _drain(relay)
         if session_id in self._cancel_requested:
-            return PromptResponse(stop_reason="cancelled", usage=stream.usage)
-        return PromptResponse(stop_reason="end_turn", usage=stream.usage)
+            return _PromptResponse(stop_reason="cancelled", usage=stream.usage)
+        return _PromptResponse(stop_reason="end_turn", usage=stream.usage)
 
     async def set_config_option(
         self, config_id: str, session_id: str, value: str | bool, **kwargs: Any
