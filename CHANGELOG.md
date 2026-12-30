@@ -20,7 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   AnkaLoop already uses. Prompts stream text, reasoning, tool calls, and context usage as
   `session/update` events; `session/load` replays the stored conversation; `session/list` shows
   sessions with a stored transcript; `session/cancel` stops the running turn and answers
-  `stopReason: "cancelled"`.
+  `stopReason: "cancelled"`; `session/close` releases a session's live resources while keeping
+  its stored history.
 
 ### Fixed
 

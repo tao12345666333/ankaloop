@@ -26,15 +26,17 @@ from ankaloop.acp.server import (
     ACPSessionAgent,
     _load_session_meta,
     _prompt_text,
+    _reasoning_config_option,
     _save_session_meta,
     _SessionRecord,
+    _strip_client_wrappers,
     _title_from,
     _tool_kind,
     _tool_title,
 )
 from ankaloop.application_services import ApplicationServices
 from ankaloop.client.embedded import EmbeddedClient
-from ankaloop.runtime import TurnEvent, TurnStatus
+from ankaloop.runtime import TurnCancelledError, TurnEvent, TurnStatus
 from ankaloop.session_store import SessionStore
 
 
@@ -59,6 +61,7 @@ class FakeTurn:
         self.events = events
         self.error = error
         self.cancelled = False
+        self.done = False
         self._queues: list[Any] = []
 
     def subscribe(self, *, max_bytes: int) -> Any:
@@ -75,11 +78,17 @@ class FakeTurn:
         # Yield once so the relay starts before the outcome lands.
         await asyncio.sleep(0)
         if self.error is not None:
+            self.done = True
             raise self.error
+        if self.cancelled:
+            self.done = True
+            raise TurnCancelledError("cancelled")
+        self.done = True
         return "done"
 
     async def cancel(self) -> bool:
         self.cancelled = True
+        self.done = True
         return True
 
 
@@ -123,6 +132,7 @@ def test_initialize_advertises_capabilities(agent: ACPSessionAgent) -> None:
     assert capabilities.load_session is True
     assert capabilities.session_capabilities is not None
     assert capabilities.session_capabilities.list is not None
+    assert capabilities.session_capabilities.close is not None
     # Prompts are flattened to text, so image blocks must not be advertised.
     assert capabilities.prompt_capabilities is not None
     assert capabilities.prompt_capabilities.image is False
@@ -188,8 +198,28 @@ def test_new_session_falls_back_to_global_reasoning_effort_levels(
     response = asyncio.run(agent.new_session(cwd=str(tmp_path)))
 
     values = [item.value for item in response.config_options[0].options]
-    assert "medium" in values
-    assert values[-1] == "auto"
+    assert values == ["none", "minimal", "low", "medium", "high", "xhigh", "max", "auto"]
+
+
+def test_reasoning_effort_drops_invalid_configured_values(
+    agent: ACPSessionAgent, config_dir: Path, tmp_path: Path
+) -> None:
+    _write_chat_config(config_dir, effort="high", options=["low", "bogus", "auto", "low", "high"])
+
+    response = asyncio.run(agent.new_session(cwd=str(tmp_path)))
+
+    assert [item.value for item in response.config_options[0].options] == ["low", "high", "auto"]
+
+
+def test_invalid_stored_reasoning_effort_falls_back_to_auto(
+    agent: ACPSessionAgent, config_dir: Path, tmp_path: Path
+) -> None:
+    _write_chat_config(config_dir, effort="high", options=["low", "high"])
+
+    option = _reasoning_config_option(_SessionRecord(cwd=str(tmp_path), reasoning_effort="bogus"))
+
+    assert option.current_value == "auto"
+    assert [item.value for item in option.options] == ["low", "high", "auto"]
 
 
 def test_set_reasoning_effort_is_per_session(agent: ACPSessionAgent, config_dir: Path, tmp_path: Path) -> None:
@@ -246,6 +276,26 @@ def test_title_skips_client_instruction_blocks() -> None:
         "not from the user typing in this chat.]\n\nRun the tests\n</user_request>"
     )
     assert _title_from(tool_message) == "Run the tests"
+
+
+def test_strip_client_wrappers_keeps_only_the_user_request() -> None:
+    wrapped = (
+        "<t3_code_instructions>instructions</t3_code_instructions>\n\n"
+        "<user_request>\n[T3 Code: tool notice]\n\nKeep\nformatting\n</user_request>\n\n"
+        "<runtime_info>context</runtime_info>\n"
+        "<pull_request_linking>links</pull_request_linking>\n"
+        "Use `t3_feedback` only when the user asks you to send T3 feedback."
+    )
+    assert _strip_client_wrappers(wrapped) == "Keep\nformatting"
+
+    with_context = (
+        "Plain request\n\n"
+        "<runtime_info>context</runtime_info>\n"
+        "<pull_request_linking>links</pull_request_linking>\n"
+        "Use `t3_feedback` only when the user asks you to send T3 feedback."
+    )
+    assert _strip_client_wrappers(with_context) == "Plain request"
+    assert _strip_client_wrappers("plain question") == "plain question"
 
 
 def test_metadata_save_merges_records_from_other_servers(config_dir: Path) -> None:
@@ -314,8 +364,42 @@ def test_prompt_streams_text_reasoning_and_tools(
     assert updates[3].kind == "execute"
     assert isinstance(updates[4], ToolCallProgress)
     assert updates[4].status == "completed"
+    # Progress keeps the start title by leaving title/name/kind unspecified.
+    assert updates[4].title is None
+    assert updates[4].name is None
+    assert updates[4].kind is None
     assert isinstance(updates[5], UsageUpdate)
     assert (updates[5].used, updates[5].size) == (15, 1000)
+
+
+def test_prompt_drains_events_after_runtime_terminal_event(
+    agent: ACPSessionAgent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_id = asyncio.run(agent.new_session(cwd=str(tmp_path))).session_id
+    monkeypatch.setattr(acp_server, "_FLUSH_INTERVAL", 0.0)
+
+    class SlowConn(FakeConn):
+        async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:
+            await asyncio.sleep(0)
+            await super().session_update(session_id, update, **kwargs)
+
+    agent.on_connect(SlowConn())
+    turn = FakeTurn(
+        [
+            _event("message.chunk", content="Hello"),
+            _event("tool.call_start", tool_name="bash", tool_id="t1", arguments={"command": "ls"}),
+            # The runtime publishes terminal stream events with status=None.
+            _event("turn.completed", turn_status="completed"),
+        ]
+    )
+    monkeypatch.setattr(agent._client.services.session_service, "submit", _submit(turn))
+
+    response = asyncio.run(agent.prompt(session_id, [TextContentBlock(text="hi")]))
+
+    conn: SlowConn = agent._conn  # type: ignore[assignment]
+    assert response.stop_reason == "end_turn"
+    assert conn.kinds() == ["agent_message_chunk", "tool_call"]
+    assert isinstance(conn.updates[1][1], ToolCallStart)
 
 
 def test_usage_reports_context_occupancy(
@@ -338,7 +422,44 @@ def test_usage_reports_context_occupancy(
     # Occupancy, not a running total: each report replaces the previous one.
     assert usage == [(940, 2000), (1830, 2000)]
     assert response.usage is not None
-    assert response.usage.total_tokens == 1830
+    # Prompt usage is accumulated across every model call in the turn.
+    assert response.usage.input_tokens == 2700
+    assert response.usage.output_tokens == 70
+    assert response.usage.total_tokens == 2770
+
+
+def test_usage_accumulates_cache_and_handles_missing_output(
+    agent: ACPSessionAgent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_id = asyncio.run(agent.new_session(cwd=str(tmp_path))).session_id
+    turn = FakeTurn(
+        [
+            _event(
+                "llm.usage",
+                input_tokens=900,
+                output_tokens=40,
+                cached_input_tokens=600,
+                cache_write_input_tokens=50,
+                context_window=2000,
+            ),
+            _event("llm.usage", input_tokens=1200, output_tokens=None, context_window=2000),
+            TurnEvent.transition("turn-1", TurnStatus.COMPLETED),
+        ]
+    )
+    monkeypatch.setattr(agent._client.services.session_service, "submit", _submit(turn))
+
+    response = asyncio.run(agent.prompt(session_id, [TextContentBlock(text="hi")]))
+
+    conn: FakeConn = agent._conn  # type: ignore[assignment]
+    usage = [(update.used, update.size) for _, update in conn.updates if isinstance(update, UsageUpdate)]
+    # Missing output usage must not carry over the previous call's output.
+    assert usage == [(940, 2000), (1200, 2000)]
+    assert response.usage is not None
+    assert response.usage.input_tokens == 2100
+    assert response.usage.output_tokens == 40
+    assert response.usage.total_tokens == 2140
+    assert response.usage.cached_read_tokens == 600
+    assert response.usage.cached_write_tokens == 50
 
 
 def test_failed_tool_reports_failure(agent: ACPSessionAgent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -384,7 +505,7 @@ def test_prompt_failure_returns_refusal(
     agent: ACPSessionAgent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     session_id = asyncio.run(agent.new_session(cwd=str(tmp_path))).session_id
-    turn = FakeTurn([], error=RuntimeError("provider down"))
+    turn = FakeTurn([_event("turn.failed", turn_status="failed")], error=RuntimeError("provider down"))
     monkeypatch.setattr(agent._client.services.session_service, "submit", _submit(turn))
 
     response = asyncio.run(agent.prompt(session_id, [TextContentBlock(text="go")]))
@@ -398,7 +519,7 @@ def test_prompt_failure_returns_refusal(
 
 def test_cancel_reports_cancelled(agent: ACPSessionAgent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     session_id = asyncio.run(agent.new_session(cwd=str(tmp_path))).session_id
-    turn = FakeTurn([])
+    turn = FakeTurn([_event("turn.cancelled", turn_status="cancelled")])
     started = asyncio.Event()
 
     async def run() -> Any:
@@ -417,6 +538,25 @@ def test_cancel_reports_cancelled(agent: ACPSessionAgent, tmp_path: Path, monkey
         return await prompt
 
     response = asyncio.run(run())
+
+    assert turn.cancelled is True
+    assert response.stop_reason == "cancelled"
+
+
+def test_cancel_before_handle_is_active_is_honored(
+    agent: ACPSessionAgent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_id = asyncio.run(agent.new_session(cwd=str(tmp_path))).session_id
+    turn = FakeTurn([_event("turn.cancelled", turn_status="cancelled")])
+
+    async def submit(*args: Any, **kwargs: Any) -> FakeTurn:
+        # The client cancels after the prompt started but before it is active.
+        await agent.cancel(session_id)
+        return turn
+
+    monkeypatch.setattr(agent._client.services.session_service, "submit", submit)
+
+    response = asyncio.run(agent.prompt(session_id, [TextContentBlock(text="long")]))
 
     assert turn.cancelled is True
     assert response.stop_reason == "cancelled"
@@ -459,6 +599,148 @@ def test_load_session_replays_history(agent: ACPSessionAgent, config_dir: Path, 
         ("agent_message_chunk", "second answer"),
     ]
     assert session_id in agent._client._sessions
+
+
+def test_load_session_replays_clean_text_and_tool_calls(
+    agent: ACPSessionAgent, config_dir: Path, tmp_path: Path
+) -> None:
+    session_id = asyncio.run(agent.new_session(cwd=str(tmp_path))).session_id
+    embedded_agent = agent._client._sessions[session_id].agent
+    embedded_agent._session_store = SessionStore(config_dir / "sessions", session_id)
+    wrapped = (
+        "<t3_code_instructions>instructions</t3_code_instructions>\n\n"
+        "<user_request>\n[T3 Code: tool notice]\n\nRun tests\n</user_request>\n\n"
+        "<runtime_info>context</runtime_info>"
+    )
+    embedded_agent._session_state.commit_turn(
+        "turn-1",
+        [
+            {"role": "user", "content": wrapped},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "bash", "arguments": '{"command": "pytest"}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "name": "bash", "content": "1 passed"},
+            {"role": "assistant", "content": "All good"},
+        ],
+    )
+    embedded_agent._persist_session_state(embedded_agent._session_state)
+    asyncio.run(agent._client.delete_session(session_id))
+
+    asyncio.run(agent.load_session(cwd=str(tmp_path), session_id=session_id))
+
+    conn: FakeConn = agent._conn  # type: ignore[assignment]
+    updates = [update for _, update in conn.updates]
+    assert updates[0].session_update == "user_message_chunk"
+    assert updates[0].content.text == "Run tests"  # type: ignore[union-attr]
+    assert isinstance(updates[1], ToolCallStart)
+    assert updates[1].tool_call_id == "call_1"
+    assert updates[1].title == "pytest"
+    assert updates[1].kind == "execute"
+    assert isinstance(updates[2], ToolCallProgress)
+    assert updates[2].tool_call_id == "call_1"
+    assert updates[2].status == "completed"
+    assert updates[2].raw_output == "1 passed"
+    assert isinstance(updates[3], AgentMessageChunk)
+    assert updates[3].content.text == "All good"  # type: ignore[union-attr]
+
+
+def test_close_session_releases_live_session_but_keeps_transcript(
+    agent: ACPSessionAgent, config_dir: Path, tmp_path: Path
+) -> None:
+    session_id = asyncio.run(agent.new_session(cwd=str(tmp_path))).session_id
+    embedded_agent = agent._client._sessions[session_id].agent
+    embedded_agent._session_store = SessionStore(config_dir / "sessions", session_id)
+    embedded_agent._session_state.commit_turn(
+        "turn-1",
+        [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}],
+    )
+    embedded_agent._persist_session_state(embedded_agent._session_state)
+
+    asyncio.run(agent.close_session(session_id))
+
+    assert session_id not in agent._client._sessions
+    assert (config_dir / "sessions" / f"{session_id}.json").exists()
+    assert session_id in _load_session_meta()
+    # Closing again is a no-op, and the stored session can still be loaded.
+    asyncio.run(agent.close_session(session_id))
+    asyncio.run(agent.load_session(cwd=str(tmp_path), session_id=session_id))
+    assert session_id in agent._client._sessions
+
+
+def test_close_session_cancels_active_turn(
+    agent: ACPSessionAgent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_id = asyncio.run(agent.new_session(cwd=str(tmp_path))).session_id
+    released = asyncio.Event()
+
+    class BlockingTurn(FakeTurn):
+        async def wait(self) -> str:
+            await released.wait()
+            raise TurnCancelledError("closed")
+
+        async def cancel(self) -> bool:
+            self.cancelled = True
+            released.set()
+            return True
+
+    turn = BlockingTurn([_event("turn.cancelled", turn_status="cancelled")])
+
+    async def run() -> tuple[Any, Any]:
+        started = asyncio.Event()
+
+        async def submit(*args: Any, **kwargs: Any) -> BlockingTurn:
+            started.set()
+            return turn
+
+        monkeypatch.setattr(agent._client.services.session_service, "submit", submit)
+        prompt = asyncio.create_task(agent.prompt(session_id, [TextContentBlock(text="long")]))
+        await started.wait()
+        while session_id not in agent._active:
+            await asyncio.sleep(0)
+        response = await agent.close_session(session_id)
+        return response, await prompt
+
+    close_response, prompt_response = asyncio.run(run())
+
+    assert turn.cancelled is True
+    assert prompt_response.stop_reason == "cancelled"
+    assert close_response is not None
+
+
+def test_corrupt_transcript_is_reported_as_missing_session(
+    agent: ACPSessionAgent, config_dir: Path, tmp_path: Path
+) -> None:
+    sessions_dir = config_dir / "sessions"
+    sessions_dir.mkdir(parents=True)
+    (sessions_dir / "bad.json").write_text("{not json", encoding="utf-8")
+
+    with pytest.raises(RequestError):
+        asyncio.run(agent.load_session(cwd=str(tmp_path), session_id="bad"))
+
+
+def test_prompt_refreshes_stale_t3_title(
+    agent: ACPSessionAgent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_id = asyncio.run(agent.new_session(cwd=str(tmp_path))).session_id
+    agent._sessions[session_id].title = "[T3 Code: tool notice] Old title"
+    turn = FakeTurn([_event("turn.completed", turn_status="completed")])
+    monkeypatch.setattr(agent._client.services.session_service, "submit", _submit(turn))
+
+    wrapped = (
+        "<t3_code_instructions>instructions</t3_code_instructions>\n\n"
+        "<user_request>\n[T3 Code: tool notice]\n\nFresh title\n</user_request>"
+    )
+    asyncio.run(agent.prompt(session_id, [TextContentBlock(text=wrapped)]))
+
+    assert agent._sessions[session_id].title == "Fresh title"
 
 
 def test_list_sessions_requires_stored_transcript(agent: ACPSessionAgent, config_dir: Path, tmp_path: Path) -> None:

@@ -97,7 +97,7 @@ anka telegram setup
 | **Context** | Persistent sessions, `AGENTS.md` rules, progressive loading, and smart compaction |
 | **Memory** | Durable facts, episodic history, persona files, and full-text session search |
 | **Agents** | Built-in `coder`, `explorer`, `planner`, and `focused_coder` roles |
-| **Interfaces** | Rich terminal UI, FastAPI HTTP/WebSocket server, ACP for editor clients, and Telegram bot |
+| **Interfaces** | Rich terminal UI, FastAPI HTTP/WebSocket server, ACP for other clients (T3 Code, Paseo, Lody, Zed, etc.), and Telegram bot |
 | **Research** | Built-in web search/fetch plus MCP integration over stdio and HTTP/SSE |
 | **Extensions** | Skills, slash commands, hooks, custom YAML agent specs, and an event bus |
 | **Automation** | Cron-compatible jobs for systemd, Kubernetes, and external schedulers |
@@ -398,8 +398,9 @@ sessions. Register it as a custom agent, for example in Zed's `settings.json`:
 ```
 
 Each ACP session maps to one AnkaLoop session: prompts stream text, reasoning, tool calls, and
-context usage back to the client, `session/load` replays the stored conversation, and cancelling
-a prompt stops the running turn.
+context usage back to the client, `session/load` replays the stored conversation, cancelling a
+prompt stops the running turn, and `session/close` releases live resources while keeping the
+stored history available for a later load.
 
 When the active provider declares `reasoning_effort_options`, ACP clients can also show a
 per-session reasoning effort picker. Changing it only affects that session and is persisted with

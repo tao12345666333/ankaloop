@@ -38,6 +38,7 @@ from acp.schema import (
     AgentCapabilities,
     AgentMessageChunk,
     AgentThoughtChunk,
+    CloseSessionResponse,
     EmbeddedResource,
     ImageContentBlock,
     Implementation,
@@ -45,6 +46,7 @@ from acp.schema import (
     PromptCapabilities,
     ResourceLink,
     SessionCapabilities,
+    SessionCloseCapabilities,
     SessionConfigOptionSelect,
     SessionConfigSelectOption,
     SessionInfo,
@@ -62,11 +64,12 @@ from rich.console import Console
 
 from .. import __version__
 from ..client.embedded import EmbeddedClient
+from ..client.exceptions import SessionNotFoundError
 from ..config import ChatConfig, load_config
 from ..constants import CONFIG_DIR
 from ..llm import REASONING_EFFORT_LEVELS, normalize_reasoning_effort
 from ..runtime import TurnEvent
-from ..session_store import SessionStore
+from ..session_store import SessionStore, SessionStoreError
 
 if TYPE_CHECKING:
     from acp.schema import (
@@ -95,9 +98,13 @@ _EVENT_QUEUE_BYTES = 4 * 1024 * 1024
 """Per-turn event buffer; output is coalesced before it reaches the client."""
 
 _TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
+_TERMINAL_EVENT_TYPES = frozenset(f"turn.{status}" for status in _TERMINAL_STATUSES)
 
 _FLUSH_INTERVAL = 0.1
 """Seconds between streaming flushes of buffered model output."""
+
+_RELAY_DRAIN_TIMEOUT = 5.0
+"""Seconds to let a finished turn's event relay deliver its remaining updates."""
 
 _LOCK_MODULE = importlib.import_module("msvcrt" if os.name == "nt" else "fcntl")
 
@@ -134,28 +141,43 @@ class _SessionRecord:
 class _TurnStream:
     """Translate one turn's runtime events into ACP session updates."""
 
-    def __init__(self, agent: ACPSessionAgent, session_id: str) -> None:
+    def __init__(self, agent: ACPSessionAgent, session_id: str, handle: TurnHandle) -> None:
         self._agent = agent
         self._session_id = session_id
+        # Subscribe synchronously right after submit so no event can slip past.
+        self._queue = handle.subscribe(max_bytes=_EVENT_QUEUE_BYTES)
+        self._handle = handle
         self._text: list[str] = []
         self._reasoning: list[str] = []
         self._input_tokens = 0
         self._output_tokens = 0
+        self._cached_read_tokens = 0
+        self._cached_write_tokens = 0
+        self._latest_input_tokens = 0
+        self._latest_output_tokens = 0
         self._context_window = 0
         self._reported_usage: tuple[int, int] | None = None
         self._last_flush = 0.0
 
-    async def run(self, handle: TurnHandle) -> None:
+    async def run(self) -> None:
         """Publish updates until the turn reaches a terminal state."""
-        queue = handle.subscribe(max_bytes=_EVENT_QUEUE_BYTES)
         try:
             while True:
-                event = await queue.get()
+                event = await self._queue.get()
                 await self.publish(event)
-                if event.status is not None and event.status.value in _TERMINAL_STATUSES:
+                if _is_terminal_event(event):
                     return
         finally:
-            handle.unsubscribe(queue)
+            self._handle.unsubscribe(self._queue)
+            take_dropped = getattr(self._queue, "take_dropped", None)
+            if callable(take_dropped):
+                dropped = take_dropped()
+                if dropped:
+                    logger.warning(
+                        "ACP client for session %s fell behind; dropped %d delta events",
+                        self._session_id,
+                        dropped,
+                    )
             with contextlib.suppress(Exception):
                 await self.flush()
 
@@ -167,7 +189,7 @@ class _TurnStream:
         elif event.type == "message.reasoning":
             self._reasoning.append(str(event.data.get("content", "")))
             await self._flush_if_due()
-        elif event.type.startswith("turn.") and event.status is not None:
+        elif event.type.startswith("turn."):
             pass  # The final flush and the prompt response carry the outcome.
         elif event.type == "tool.call_start":
             await self.flush()
@@ -185,7 +207,6 @@ class _TurnStream:
             )
         elif event.type.startswith("tool.call_"):
             await self.flush()
-            name = str(event.data.get("tool_name", "tool"))
             status: Literal["completed", "failed"]
             if event.type == "tool.call_complete":
                 # A completed call can still be a failed tool invocation.
@@ -193,13 +214,12 @@ class _TurnStream:
                 status = "completed" if succeeded else "failed"
             else:
                 status = "failed"
+            # Progress updates omit title/name/kind: ACP treats absent fields as
+            # unchanged, so the title from ToolCallStart stays visible.
             await self._agent.send_update(
                 self._session_id,
                 ToolCallProgress(
                     tool_call_id=_tool_call_id(event),
-                    title=name,
-                    name=name,
-                    kind=_tool_kind(name),
                     status=status,
                     raw_output=event.data.get("error") if status == "failed" else None,
                 ),
@@ -226,17 +246,28 @@ class _TurnStream:
             await self._agent.send_update(self._session_id, AgentMessageChunk(content=TextContentBlock(text=content)))
 
     async def _publish_usage(self, data: dict[str, Any]) -> None:
-        """Report context occupancy: the latest prompt plus its output."""
+        """Report context occupancy and accumulate the turn's token usage."""
         input_tokens = data.get("input_tokens")
         output_tokens = data.get("output_tokens")
         if isinstance(input_tokens, int):
-            self._input_tokens = input_tokens
+            self._latest_input_tokens = input_tokens
+            self._input_tokens += input_tokens
         if isinstance(output_tokens, int):
-            self._output_tokens = output_tokens
+            self._latest_output_tokens = output_tokens
+            self._output_tokens += output_tokens
+        else:
+            # A provider that omitted output usage still filled the prompt context.
+            self._latest_output_tokens = 0
+        cached_read = data.get("cached_input_tokens")
+        if isinstance(cached_read, int):
+            self._cached_read_tokens += cached_read
+        cached_write = data.get("cache_write_input_tokens")
+        if isinstance(cached_write, int):
+            self._cached_write_tokens += cached_write
         window = data.get("context_window")
         if isinstance(window, int):
             self._context_window = window
-        used = self._input_tokens + self._output_tokens
+        used = self._latest_input_tokens + self._latest_output_tokens
         size = max(self._context_window, used)
         if used == 0 or (used, size) == self._reported_usage:
             return
@@ -245,11 +276,13 @@ class _TurnStream:
 
     @property
     def usage(self) -> Usage:
-        """Token usage of the turn's latest model call."""
+        """Token usage accumulated across every model call in the turn."""
         return Usage(
             input_tokens=self._input_tokens,
             output_tokens=self._output_tokens,
             total_tokens=self._input_tokens + self._output_tokens,
+            cached_read_tokens=self._cached_read_tokens or None,
+            cached_write_tokens=self._cached_write_tokens or None,
         )
 
 
@@ -294,7 +327,10 @@ class ACPSessionAgent(Agent):  # type: ignore[abstract]
                 load_session=True,
                 # Prompts reach the runtime as text, so image blocks are only placeholders.
                 prompt_capabilities=PromptCapabilities(image=False, embedded_context=True),
-                session_capabilities=SessionCapabilities(list=SessionListCapabilities()),
+                session_capabilities=SessionCapabilities(
+                    list=SessionListCapabilities(),
+                    close=SessionCloseCapabilities(),
+                ),
             ),
         )
 
@@ -308,9 +344,10 @@ class ACPSessionAgent(Agent):  # type: ignore[abstract]
         """Create an embedded session in the client's working directory."""
         del additional_directories, mcp_servers, kwargs
         session_id = uuid4().hex
+        resolved_cwd = _normalize(cwd)
         await self._client.connect()
-        await self._client.create_session(cwd=cwd, agent_name=self._agent_name, session_id=session_id)
-        record = _SessionRecord(cwd=cwd, updated_at=_now())
+        await self._client.create_session(cwd=resolved_cwd, agent_name=self._agent_name, session_id=session_id)
+        record = _SessionRecord(cwd=resolved_cwd, updated_at=_now())
         self._sessions[session_id] = record
         _save_session_meta(self._sessions)
         return NewSessionResponse(session_id=session_id, config_options=[_reasoning_config_option(record)])
@@ -327,19 +364,56 @@ class ACPSessionAgent(Agent):  # type: ignore[abstract]
         del mcp_servers, additional_directories, kwargs
         if not await self._attach(session_id, cwd):
             raise RequestError.resource_not_found(f"session {session_id}")
-        for message in self._client._sessions[session_id].agent.conversation_history:
-            content = _message_text(message.get("content"))
-            if not content:
-                continue
-            if message.get("role") == "user":
-                await self.send_update(session_id, UserMessageChunk(content=TextContentBlock(text=content)))
-            elif message.get("role") == "assistant":
-                await self.send_update(session_id, AgentMessageChunk(content=TextContentBlock(text=content)))
+        await self._replay_history(session_id, self._client._sessions[session_id].agent.conversation_history)
         record = self._sessions[session_id]
         record.updated_at = _now()
         _save_session_meta(self._sessions)
         self._apply_reasoning_effort(session_id, record)
         return LoadSessionResponse(config_options=[_reasoning_config_option(record)])
+
+    async def _replay_history(self, session_id: str, messages: list[dict[str, Any]]) -> None:
+        """Replay a stored conversation as ACP updates for ``session/load``."""
+        for message in messages:
+            role = message.get("role")
+            if role == "user":
+                content = _strip_client_wrappers(_message_text(message.get("content")))
+                if content:
+                    await self.send_update(session_id, UserMessageChunk(content=TextContentBlock(text=content)))
+            elif role == "assistant":
+                content = _message_text(message.get("content"))
+                if content:
+                    await self.send_update(session_id, AgentMessageChunk(content=TextContentBlock(text=content)))
+                for call in message.get("tool_calls") or []:
+                    if not isinstance(call, dict):
+                        continue
+                    raw_function = call.get("function")
+                    function: dict[str, Any] = raw_function if isinstance(raw_function, dict) else {}
+                    name = str(function.get("name") or call.get("name") or "tool")
+                    arguments = _tool_arguments(function.get("arguments", call.get("arguments")))
+                    await self.send_update(
+                        session_id,
+                        ToolCallStart(
+                            tool_call_id=str(call.get("id") or uuid4().hex),
+                            title=_tool_title(name, arguments),
+                            name=name,
+                            kind=_tool_kind(name),
+                            status="in_progress",
+                            raw_input=arguments,
+                        ),
+                    )
+            elif role == "tool":
+                call_id = message.get("tool_call_id")
+                if not isinstance(call_id, str) or not call_id:
+                    continue
+                content = _message_text(message.get("content"))
+                await self.send_update(
+                    session_id,
+                    ToolCallProgress(
+                        tool_call_id=call_id,
+                        status="completed",
+                        raw_output=content or None,
+                    ),
+                )
 
     async def list_sessions(
         self, cwd: str | None = None, cursor: str | None = None, **kwargs: Any
@@ -356,14 +430,15 @@ class ACPSessionAgent(Agent):  # type: ignore[abstract]
         for session_id, record in sorted(
             self._sessions.items(), key=lambda item: item[1].updated_at or "", reverse=True
         ):
-            if root is not None and _normalize(record.cwd) != root:
+            resolved_cwd = _normalize(record.cwd)
+            if root is not None and resolved_cwd != root:
                 continue
             if not (_session_meta_path().parent / "sessions" / f"{session_id}.json").exists():
                 continue
             sessions.append(
                 SessionInfo(
                     session_id=session_id,
-                    cwd=record.cwd,
+                    cwd=resolved_cwd,
                     title=record.title,
                     updated_at=record.updated_at,
                 )
@@ -378,15 +453,18 @@ class ACPSessionAgent(Agent):  # type: ignore[abstract]
     ) -> PromptResponse:
         """Run one turn and stream it to the client."""
         del kwargs
+        # Drop a stale cancel from an earlier turn before this one can be cancelled.
+        self._cancel_requested.discard(session_id)
         record = self._sessions.get(session_id)
         if record is None or not await self._attach(session_id, record.cwd):
             raise RequestError.invalid_params({"sessionId": session_id})
         self._apply_reasoning_effort(session_id, record)
-        self._cancel_requested.discard(session_id)
         content = _prompt_text(prompt)
-        # Older sessions persisted a title taken from client instruction tags.
-        if (not record.title or record.title.startswith("<")) and content.strip():
-            record.title = _title_from(content)
+        title = _title_from(content)
+        # Older sessions persisted a title taken from client instruction tags or
+        # from the T3 Code tool notice.
+        if title and (not record.title or record.title.startswith("<") or record.title.startswith("[T3 Code:")):
+            record.title = title
         record.updated_at = _now()
         _save_session_meta(self._sessions)
 
@@ -398,27 +476,31 @@ class ACPSessionAgent(Agent):  # type: ignore[abstract]
             show_progress=False,
         )
         self._active[session_id] = handle
-        stream = _TurnStream(self, session_id)
-        relay = asyncio.create_task(stream.run(handle))
+        stream = _TurnStream(self, session_id, handle)
+        relay = asyncio.create_task(stream.run())
         relay.add_done_callback(_consume_exception)
         try:
+            if session_id in self._cancel_requested:
+                # `session/cancel` arrived before the handle became active.
+                await handle.cancel()
             await handle.wait()
         except asyncio.CancelledError:
             # `session/cancel` arrives as a notification; only that turns into
             # a cancelled response, while shutdown still propagates.
             task = asyncio.current_task()
             if not self._cancel_requested or task is None or task.uncancel() > 0:
+                await _finish(relay)
                 raise
-            await _finish(relay)
+            await _drain(relay)
             return PromptResponse(stop_reason="cancelled", usage=stream.usage)
         except Exception as exc:
             logger.info("ACP turn failed for session %s: %s", session_id, exc)
-            await _finish(relay)
+            await _drain(relay)
             await self.send_update(session_id, AgentMessageChunk(content=TextContentBlock(text=f"\nError: {exc}")))
             return PromptResponse(stop_reason="refusal", usage=stream.usage)
         finally:
             self._active.pop(session_id, None)
-        await _finish(relay)
+        await _drain(relay)
         if session_id in self._cancel_requested:
             return PromptResponse(stop_reason="cancelled", usage=stream.usage)
         return PromptResponse(stop_reason="end_turn", usage=stream.usage)
@@ -460,6 +542,18 @@ class ACPSessionAgent(Agent):  # type: ignore[abstract]
         if handle is not None:
             await handle.cancel()
 
+    async def close_session(self, session_id: str, **kwargs: Any) -> CloseSessionResponse:
+        """Release a session's live resources without deleting its transcript."""
+        del kwargs
+        handle = self._active.get(session_id)
+        if handle is not None and not handle.done:
+            self._cancel_requested.add(session_id)
+            await handle.cancel()
+        if session_id in self._client._sessions:
+            with contextlib.suppress(SessionNotFoundError):
+                await self._client.delete_session(session_id)
+        return CloseSessionResponse()
+
     async def close(self) -> None:
         """Release every embedded session."""
         await self._client.close()
@@ -484,20 +578,58 @@ class ACPSessionAgent(Agent):  # type: ignore[abstract]
         """Bind an embedded session to a stored transcript, or reuse it."""
         if session_id in self._client._sessions:
             return True
-        stored = SessionStore(_session_meta_path().parent / "sessions", session_id).load()
+        try:
+            stored = SessionStore(_session_meta_path().parent / "sessions", session_id).load()
+        except SessionStoreError:
+            logger.warning("Could not load stored ACP session %s", session_id, exc_info=True)
+            return False
         if stored is None:
             return False
-        record = self._sessions.setdefault(session_id, _SessionRecord(cwd=cwd or str(Path.cwd())))
+        record = self._sessions.get(session_id)
+        if record is None:
+            record = _SessionRecord(cwd=_normalize(cwd or str(Path.cwd())))
+            self._sessions[session_id] = record
+        elif not Path(record.cwd).is_absolute():
+            record.cwd = _normalize(record.cwd)
         await self._client.connect()
         await self._client.create_session(cwd=record.cwd, agent_name=self._agent_name, session_id=session_id)
         return True
 
 
+def _is_terminal_event(event: TurnEvent) -> bool:
+    """Return whether a stream event marks the turn's end."""
+    if event.status is not None and event.status.value in _TERMINAL_STATUSES:
+        return True
+    if event.type in _TERMINAL_EVENT_TYPES:
+        return True
+    status = event.data.get("turn_status")
+    return event.type.startswith("turn.") and isinstance(status, str) and status in _TERMINAL_STATUSES
+
+
 async def _finish(relay: asyncio.Task[None]) -> None:
-    """Wait for the relay to flush, unless it already stopped."""
+    """Stop the relay and wait for it to unwind."""
     if not relay.done():
         relay.cancel()
     await asyncio.gather(relay, return_exceptions=True)
+
+
+async def _drain(relay: asyncio.Task[None]) -> None:
+    """Wait for a finished turn's relay to deliver queued updates, with a bound."""
+    if relay.done():
+        await asyncio.gather(relay, return_exceptions=True)
+        return
+    try:
+        await asyncio.wait_for(asyncio.shield(relay), timeout=_RELAY_DRAIN_TIMEOUT)
+    except TimeoutError:
+        logger.warning("Timed out waiting for ACP turn relay to deliver updates")
+        await _finish(relay)
+    except asyncio.CancelledError:
+        await _finish(relay)
+        raise
+    except Exception:
+        # The relay's done callback already observed its exception; the turn
+        # outcome itself comes from the handle.
+        pass
 
 
 def _consume_exception(task: asyncio.Task[Any]) -> None:
@@ -533,6 +665,16 @@ def _message_text(content: Any) -> str:
     if isinstance(content, list):
         return "".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
     return ""
+
+
+def _tool_arguments(value: Any) -> Any:
+    """Decode stored JSON tool arguments, leaving already-structured values alone."""
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return value
+    return value
 
 
 def _tool_call_id(event: TurnEvent) -> str:
@@ -581,28 +723,43 @@ _REASONING_EFFORT_LABELS = {
 }
 
 
+_REASONING_EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+_CLIENT_CONTEXT_TAGS = ("t3_code_instructions", "runtime_info", "pull_request_linking")
+_T3_NOTICE = re.compile(r"^\[T3 Code:[^\]]*\]\s*", re.IGNORECASE)
+_T3_FEEDBACK_LINE = re.compile(r"\n?Use `t3_feedback` only when the user asks you to send T3 feedback\.\s*$")
+
+
 def _reasoning_effort_values(chat: ChatConfig | None) -> list[str]:
     """Return the effort values the active provider accepts."""
     configured = list(chat.reasoning_effort_options or []) if chat else []
-    values = [value for value in configured if value != "auto"]
+    values: list[str] = []
+    for raw in configured:
+        try:
+            value = normalize_reasoning_effort(raw)
+        except ValueError:
+            continue
+        if value is not None and value not in values:
+            values.append(value)
     if not values:
-        values = sorted(REASONING_EFFORT_LEVELS - {"auto"})
-    if "auto" not in values:
-        values.append("auto")
+        values = list(_REASONING_EFFORT_ORDER)
+    values.append("auto")
     return values
 
 
-def _session_reasoning_effort(record: _SessionRecord, chat: ChatConfig | None) -> str:
+def _session_reasoning_effort(record: _SessionRecord, chat: ChatConfig | None, values: list[str]) -> str:
     """Return the effort this session will actually use."""
-    if record.reasoning_effort is not None:
-        return record.reasoning_effort
-    raw = chat.reasoning_effort if chat else None
-    if not raw:
+    candidate = record.reasoning_effort
+    if candidate is None:
+        raw = chat.reasoning_effort if chat else None
+        if raw:
+            try:
+                candidate = normalize_reasoning_effort(raw) or "auto"
+            except ValueError:
+                candidate = None
+    if candidate not in values:
         return "auto"
-    try:
-        return normalize_reasoning_effort(raw) or "auto"
-    except ValueError:
-        return str(raw).strip().lower() or "auto"
+    return candidate
 
 
 def _reasoning_config_option(record: _SessionRecord) -> SessionConfigOptionSelect:
@@ -613,9 +770,7 @@ def _reasoning_config_option(record: _SessionRecord) -> SessionConfigOptionSelec
         logger.debug("Could not load reasoning effort options", exc_info=True)
         chat = None
     values = _reasoning_effort_values(chat)
-    current = _session_reasoning_effort(record, chat)
-    if current not in values:
-        values.insert(0, current)
+    current = _session_reasoning_effort(record, chat, values)
     return SessionConfigOptionSelect(
         type="select",
         id="reasoning_effort",
@@ -630,31 +785,38 @@ def _reasoning_config_option(record: _SessionRecord) -> SessionConfigOptionSelec
     )
 
 
-def _title_from(content: str) -> str:
-    """Derive a short session title from the first prompt."""
-    first = " ".join(content.split())
+def _strip_client_wrappers(content: str) -> str:
+    """Remove client instruction and context blocks from a user message."""
+    text = content.strip()
     # Some clients wrap the real request in a tag next to their instructions.
-    match = re.search(r"<user_request>(.*?)</user_request>", first, re.IGNORECASE)
+    match = re.search(r"<user_request>(.*?)</user_request>", text, re.IGNORECASE | re.DOTALL)
     if match:
-        first = match.group(1).strip()
+        text = match.group(1).strip()
     else:
+        for tag in _CLIENT_CONTEXT_TAGS:
+            text = re.sub(rf"<{tag}\b.*?</{tag}>", "", text, flags=re.IGNORECASE | re.DOTALL)
+        text = _T3_FEEDBACK_LINE.sub("", text).strip()
         # Otherwise skip leading wire-instruction tags such as
         # ``<t3_code_instructions>...</t3_code_instructions>``.
-        while first.startswith("<"):
-            close = first.find("</")
-            end = first.find(">", close)
+        while text.startswith("<"):
+            close = text.find("</")
+            end = text.find(">", close)
             if close < 0 or end < 0:
                 break
-            first = first[end + 1 :].strip()
+            text = text[end + 1 :].strip()
     # T3 Code prefixes messages sent through its tools with a bracketed
     # notice that is not part of the user's request.
-    if first.startswith("[T3 Code:") and "] " in first:
-        first = first.partition("] ")[2].strip()
+    return _T3_NOTICE.sub("", text).strip()
+
+
+def _title_from(content: str) -> str:
+    """Derive a short session title from the first prompt."""
+    first = " ".join(_strip_client_wrappers(content).split())
     return first if len(first) <= 60 else first[:57] + "..."
 
 
 def _now() -> str:
-    return datetime.now().astimezone().isoformat(timespec="seconds")
+    return datetime.now().astimezone().isoformat(timespec="microseconds")
 
 
 def _normalize(path: str) -> str:
