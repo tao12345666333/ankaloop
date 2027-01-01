@@ -24,7 +24,7 @@ the `ankaloop` command. The initialization wizard stores configuration in
 and `uvx ankaloop`.
 
 Telegram support is optional: `python -m pip install "ankaloop[telegram]"`. Provider support,
-including Anthropic, is included in the base package; do not install an `anthropic` extra.
+including Anthropic, is included in the base package.
 
 ### Terminal integration (Herdr / OSC 7501)
 
@@ -93,8 +93,8 @@ instruction, or `accepted: false` when no turn is active. Empty instructions ret
 git clone https://github.com/tao12345666333/ankaloop.git
 cd ankaloop
 
-# Install with development dependencies
-pip install -e ".[dev]"
+# Install with development and Telegram dependencies (needed to collect the full test suite)
+pip install -e ".[dev,telegram]"
 
 # Or using uv (recommended)
 uv sync --extra dev --extra telegram
@@ -130,7 +130,7 @@ make format
 make type-check
 
 # Run all checks
-make lint && make format && make test
+make format && make lint && make type-check && make test
 ```
 
 ### 5. Development Workflow

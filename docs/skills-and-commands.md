@@ -41,9 +41,11 @@ When reviewing code, follow these best practices:
 ...
 ```
 
-The frontmatter must include:
+The frontmatter requires:
 - `name`: The skill name (used for activation)
-- `description`: A brief description shown in listings
+
+It should also include:
+- `description`: A brief description shown in listings (defaults to an empty string)
 
 ### Discovery Locations
 
@@ -82,7 +84,7 @@ from ankaloop import get_skill_manager
 # Get the skill manager
 sm = get_skill_manager()
 
-# Discover skills
+# Discover skills (optionally pass a project root directory)
 sm.discover_skills()
 
 # List skills
@@ -153,7 +155,8 @@ prompt = "Explain {{args}} in simple terms"
 Using `/explain Python generators` sends: "Explain Python generators in simple terms"
 
 #### Default Behavior
-If no `{{args}}` is present, the full command is appended to the prompt.
+If no `{{args}}` is present (and arguments were given), the full command line (`/command args`)
+is appended to the prompt.
 
 ### Shell Injection `!{...}`
 
@@ -202,10 +205,16 @@ AnkaLoop provides several built-in commands:
 
 | Command | Description |
 |---------|-------------|
-| `/help` | Show available commands |
-| `/skills` | Manage skills |
+| `/help` | Show available slash commands |
+| `/skills` | Manage skills: `/skills [list\|activate\|deactivate\|show]` |
+| `/activate` | Shorthand for `/skills activate <name>` |
+| `/skill:<name>` | Invoke a skill by name with optional `key=value` arguments |
 | `/clear` | Clear conversation history |
 | `/info` | Show session information |
+| `/new` | Start a new conversation session |
+| `/session` | Manage sessions: `/session new\|list\|switch <id>` |
+| `/cancel` | Cancel the current operation |
+| `/soul`, `/identity` | Show or set the global persona files (`SOUL.md`, `IDENTITY.md`) |
 | `/exit` | Exit the chat session |
 
 ### Programmatic Usage
@@ -216,7 +225,7 @@ from ankaloop import get_command_manager
 # Get the command manager
 cm = get_command_manager()
 
-# Discover commands
+# Discover commands (optionally pass a project root directory)
 cm.discover_commands()
 
 # List commands
@@ -247,6 +256,9 @@ examples/
         ├── commit.toml
         └── log.toml
 ```
+
+The repository also contains additional example skills (`ai-engineer`, `mobile-developer`,
+`react-developer`), commands, agents, hooks, and plugins under `examples/`.
 
 To use these examples, copy them to your config directory:
 

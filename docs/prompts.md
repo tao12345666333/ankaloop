@@ -1,45 +1,35 @@
-# AnkaLoop Prompt Templates System
+# AnkaLoop Prompt Templates
 
-AnkaLoop 使用模板化的 system prompt 系统，支持：
+AnkaLoop renders agent system prompts from Markdown templates. The prompt system supports:
 
-- **结构化的 Prompt 区块**：`<critical_rules>`, `<workflow>`, `<editing_files>` 等
-- **模型特定优化**：为 Claude 提供专门的 prompt（扩展思考指导）
-- **动态环境注入**：工作目录、Git 状态、日期时间等
-- **Skills 和 Memory 文件集成**
-- **用户语言匹配**：自动使用与用户相同的语言回复
-- **并行工具调用**：强调并行执行以提高效率
-- **KISS 原则**：保持简单，避免过度复杂化
+- Structured prompt sections (`<core_rules>`, `<workflow>`, `<environment>`, ...)
+- Model-specific template variants (for example `coder_anthropic.md`)
+- Dynamic environment injection (working directory, git status, date, available tools)
+- Skills and memory sections
+- Custom template variables
 
-## 设计参考
+## Directory Structure
 
-本系统参考了多个优秀项目的 Prompt 设计：
-- **Crush** (Charmbracelet): 结构化 XML 标签、工作流程、编辑规则
-- **OpenCode** (SST): 模型特定优化、示例驱动的指导
-- **Kimi CLI** (Moonshot): 压缩优先级、语言匹配、KISS 原则
-
-## 目录结构
-
-```
+```text
 src/ankaloop/prompts/
-├── __init__.py          # 模块导出
-├── manager.py           # PromptManager 和 PromptContext 类
-└── templates/           # Prompt 模板文件
-    ├── coder.md             # 默认 coder 模板（最完整）
-    ├── coder_anthropic.md   # Claude 优化模板（扩展思考）
-    ├── explorer.md          # Explorer 子代理模板
-    ├── planner.md           # Planner 子代理模板
-    ├── initialize.md        # AGENTS.md 生成模板
-    └── compact.md           # 上下文压缩模板
+├── __init__.py          # Exports PromptManager, PromptContext, get_prompt_manager
+├── manager.py           # PromptManager, PromptContext, ModelFamily
+└── templates/           # Prompt template files
+    ├── coder.md             # Default coder prompt
+    ├── coder_anthropic.md   # Claude-specific coder variant
+    ├── explorer.md          # Explorer subagent template
+    ├── planner.md           # Planner subagent template
+    ├── initialize.md        # Repository analysis / AGENTS.md generation prompt
+    └── compact.md           # Context compaction instructions
 ```
 
-## 使用方法
+## Usage
 
-### 基本用法
+### Basic Usage
 
 ```python
 from ankaloop.prompts import PromptContext, get_prompt_manager
 
-# 创建上下文
 context = PromptContext.from_environment(
     working_dir="/path/to/project",
     model_name="claude-sonnet-4-20250514",
@@ -48,66 +38,80 @@ context = PromptContext.from_environment(
     memory_files=[{"path": "AGENTS.md", "content": "..."}],
 )
 
-# 获取渲染后的 prompt
 pm = get_prompt_manager()
 prompt = pm.get_system_prompt(context, template_name="coder")
 ```
 
-### 模型自动检测
+`PromptContext.from_environment` detects the platform, current date, and git information
+(current branch, short status, recent commits) from `working_dir`.
 
-系统会根据模型名称自动检测模型家族并使用对应的模板：
+### Model Family Detection
 
-| 模型名称包含 | 检测为 | 使用模板 |
-|-------------|--------|----------|
-| claude, anthropic | ANTHROPIC | coder_anthropic.md |
-| gpt, o1, o3 | OPENAI | coder.md (默认) |
-| gemini, palm | GEMINI | coder_gemini.md |
-| qwen | QWEN | coder.md |
-| deepseek | DEEPSEEK | coder.md |
+The model name selects a model family. When rendering `template_name`, the manager first looks
+for `<template_name>_<model_family>.md`, then falls back to `<template_name>.md`, and finally to
+the built-in default coder prompt.
 
-### 获取子代理 Prompt
+| Model name contains | Model family | Template lookup for `coder` |
+|---------------------|--------------|-----------------------------|
+| `claude`, `anthropic` | `ANTHROPIC` | `coder_anthropic.md` (exists) |
+| `gpt`, `o1`, `o3`, `openai` | `OPENAI` | falls back to `coder.md` |
+| `gemini`, `palm` | `GEMINI` | falls back to `coder.md` |
+| `qwen` | `QWEN` | falls back to `coder.md` |
+| `deepseek` | `DEEPSEEK` | falls back to `coder.md` |
+| anything else | `DEFAULT` | falls back to `coder.md` |
+
+`coder_anthropic.md` is currently the only model-specific template shipped with the package.
+
+### Getting a Subagent Spec
 
 ```python
 from ankaloop.agent_spec import get_subagent_spec
 
-# 获取 explorer 子代理配置
 explorer_spec = get_subagent_spec(
     template_name="explorer",
     working_dir="/path/to/project",
-    available_tools=["read_file", "grep"],
+    available_tools=["read_file", "grep", "glob", "think"],
 )
 ```
 
-### 列出可用模板
+`get_subagent_spec` renders the named template and returns a `ResolvedAgentSpec` with
+`mode=SUBAGENT`, `max_steps=50`, and `can_delegate=False`. `get_default_agent_spec` uses the
+`coder` template for the default primary agent.
+
+### Listing Available Templates
 
 ```python
 from ankaloop.agent_spec import list_available_templates
 
 templates = list_available_templates()
-# ['coder', 'coder_anthropic', 'coder_gemini', 'explorer', 'initialize', 'planner']
+# ['coder', 'coder_anthropic', 'compact', 'explorer', 'initialize', 'planner']
 ```
 
-## 模板变量
+## Template Variables
 
-模板支持以下变量：
+Templates are rendered with Python's `string.Template` syntax. The following variables are
+always provided by `PromptManager`:
 
-| 变量 | 描述 |
-|------|------|
-| `${working_dir}` | 当前工作目录 |
-| `${platform}` | 操作系统 (linux/darwin/windows) |
-| `${date}` | 当前日期 |
-| `${time}` | 当前时间 |
-| `${is_git_repo}` | 是否是 git 仓库 |
-| `${git_branch}` | 当前 git 分支 |
-| `${git_status}` | Git 状态摘要 |
-| `${git_recent_commits}` | 最近的 commit |
-| `${tools_list}` | 可用工具列表 |
-| `${skills_section}` | Skills XML 内容 |
-| `${memory_section}` | Memory 文件内容 |
+| Variable | Description |
+|----------|-------------|
+| `${working_dir}` | Current working directory |
+| `${platform}` | Operating system (`linux`, `darwin`, `windows`, ...) |
+| `${date}` | Current date (`YYYY-MM-DD`) |
+| `${is_git_repo}` | `"yes"` or `"no"` |
+| `${git_branch}` | Current git branch |
+| `${git_status}` | Git short status summary (`"clean"` when there are no changes) |
+| `${git_recent_commits}` | Last three commits, one per line |
+| `${available_tools}` | Available tool names, comma-separated |
+| `${tools_list}` | Available tool names as a Markdown bullet list |
+| `${skills_section}` | Rendered skills XML section |
+| `${memory_section}` | Rendered memory files section |
 
-## 条件区块
+Additional values can be passed through `PromptContext.custom_vars`; they are substituted as
+`${name}`. Unknown placeholders are left untouched.
 
-模板支持条件渲染：
+## Conditional Sections
+
+Templates support three conditional blocks:
 
 ```markdown
 {{if is_git_repo}}
@@ -123,28 +127,22 @@ ${memory_section}
 {{end}}
 ```
 
-## 自定义模板
+- `{{if is_git_repo}}` includes the block only inside a git repository.
+- `{{if skills}}` includes the block when `skills_xml` is non-empty.
+- `{{if memory}}` includes the block when `memory_files` is non-empty.
 
-1. 在 `src/ankaloop/prompts/templates/` 目录下创建新模板文件
-2. 使用 `.md` 或 `.txt` 扩展名
-3. 模板会自动被发现和加载
+When `skills_xml` or `memory_files` is empty, the `${skills_section}` / `${memory_section}`
+placeholder is removed as well.
 
-示例：创建 `templates/reviewer.md` 后可以这样使用：
+## Custom Templates
 
-```python
-prompt = pm.get_system_prompt(context, template_name="reviewer")
-```
+1. Add a `.md` or `.txt` file under `src/ankaloop/prompts/templates/` (or any directory you
+   pass to `PromptManager(templates_dir=...)`).
+2. Render it by name: `pm.get_system_prompt(context, template_name="reviewer")`.
 
-## Prompt 结构最佳实践
+## Runtime Prompt Assembly
 
-参考 Crush 和 OpenCode 的 prompt 设计，建议包含以下区块：
-
-1. **`<critical_rules>`** - 最重要的规则，优先级最高
-2. **`<communication_style>`** - 输出风格指南
-3. **`<workflow>`** - 工作流程指南
-4. **`<decision_making>`** - 自主决策指南
-5. **`<editing_files>`** - 文件编辑指南
-6. **`<error_handling>`** - 错误处理指南
-7. **`<tool_usage>`** - 工具使用指南
-8. **`<env>`** - 环境信息（动态注入）
-9. **`<available_tools>`** - 可用工具列表
+The rendered template becomes the base system prompt of an agent specification. At runtime,
+`ContextBuilder` appends everything else the model needs: project rules from `AGENTS.md`, the
+skills summary, persona and memory context, the MCP server directory, and the progressive tool
+view, all budgeted against the model's context window.

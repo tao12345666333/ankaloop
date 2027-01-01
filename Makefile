@@ -1,7 +1,7 @@
 .PHONY: install test lint format clean build publish publish-test publish-twine
 
 install:
-	pip install -e ".[dev]"
+	pip install -e ".[dev,telegram]"
 
 test:
 	pytest

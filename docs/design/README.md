@@ -2,6 +2,12 @@
 
 This directory contains internal design documents from AMCP's development phases and feature specifications. These are **not user-facing documentation** — they document the design rationale and implementation plans behind each feature.
 
+> **Historical note:** these documents were written during the project's AMCP era and are kept for
+> design context. Names, commands, module paths, and configuration keys in them (such as AMCP,
+> `amcp`, `src/amcp/`, and files that have since been renamed or removed) reflect the state at the
+> time of writing and may no longer match the current codebase. For current documentation, see the
+> [top-level docs directory](../) and the [main README](../../README.md).
+
 ### Phase Design Docs
 
 | File | Topic |
