@@ -7,18 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0] — 2027-01-01
+
 ### Added
 
 - **`apply_patch` shows the changed lines** ([#143](https://github.com/tao12345666333/ankaloop/pull/143)):
   an update result now prints a capped unified diff of the updated file (`changes[].diff`), so the
   model can see what its patch did instead of re-reading the file.
 
-- **MCP server directory and on-demand tool discovery**: the system prompt now includes a stable
+- **MCP server directory and on-demand tool discovery**
+  ([#136](https://github.com/tao12345666333/ankaloop/pull/136)): the system prompt now includes a stable
   list of configured MCP servers (with an optional per-server `description`), and the built-in
   `search_mcp_tools` tool lets the model search or list MCP tools and activate the matches within
   the same turn. Activated tools stay pinned for later turns and respect `tool_tiers`; per-server
   wildcard keys such as `"mcp__context__*": "always"` or `"hidden"` are now supported.
-- **Agent Client Protocol (ACP) server**: `anka acp serve` exposes AnkaLoop to ACP clients
+- **Agent Client Protocol (ACP) server** ([#135](https://github.com/tao12345666333/ankaloop/pull/135)):
+  `anka acp serve` exposes AnkaLoop to ACP clients
   such as Zed and T3 Code over stdio (install with `pip install "ankaloop[acp]"`). Each ACP
   session maps to an embedded session, so model, tools, skills, and stored history are the ones
   AnkaLoop already uses. Prompts stream text, reasoning, tool calls, and context usage as
@@ -71,7 +75,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
-- Removed the unused `ankaloop.protocol` adapter package, the deprecated `message_queue`
+- Removed the unused `ankaloop.protocol` adapter package
+  ([#140](https://github.com/tao12345666333/ankaloop/pull/140)), the deprecated `message_queue`
   compatibility layer, unused project-rules/event-bridge/patch helpers, the unused `sse-starlette`
   dependency, and a duplicated tool-call pairing repair implementation.
 
@@ -831,7 +836,9 @@ First release under the **AnkaLoop** name (formerly AMCP).
 
 - Initial public release: core agent engine, built-in tools (`read_file`, `grep`, `bash`, `write_file`), TOML configuration, CLI interface, and Dockerfile.
 
-[Unreleased]: https://github.com/tao12345666333/ankaloop/compare/v0.19.0...HEAD
+[Unreleased]: https://github.com/tao12345666333/ankaloop/compare/v0.21.0...HEAD
+[0.21.0]: https://github.com/tao12345666333/ankaloop/compare/v0.20.0...v0.21.0
+[0.20.0]: https://github.com/tao12345666333/ankaloop/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/tao12345666333/ankaloop/compare/v0.18.8...v0.19.0
 [0.18.8]: https://github.com/tao12345666333/ankaloop/compare/v0.18.7...v0.18.8
 [0.18.7]: https://github.com/tao12345666333/ankaloop/compare/v0.18.6...v0.18.7
