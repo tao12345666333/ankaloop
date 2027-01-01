@@ -192,13 +192,14 @@ Looking for: ['    if not user:', '        return False']...
 
 ## Configuration
 
-The `apply_patch` tool is enabled by default. To disable it, modify your config:
+The `apply_patch` tool is enabled by default and is controlled by `[chat] edit_tool_enabled`.
+`write_file` has its own `[chat] write_tool_enabled` toggle (also enabled by default).
 
 ```toml
 # ~/.config/ankaloop/config.toml
 [chat]
-# Note: Currently there's no specific toggle for apply_patch
-# It's always available when tools are enabled
+edit_tool_enabled = true    # set false to disable apply_patch
+write_tool_enabled = true   # set false to disable write_file
 ```
 
 ## Comparison with write_file
@@ -241,10 +242,12 @@ The `apply_patch` tool is enabled by default. To disable it, modify your config:
 ### Python API
 
 ```python
+from pathlib import Path
+
 from ankaloop.apply_patch import apply_patch_text, PatchParser, PatchApplier
 
 # Simple usage
-changes = apply_patch_text(patch_text)
+changes = apply_patch_text(patch_text, base_dir=Path("/project"))
 
 # Advanced usage
 parser = PatchParser()
@@ -256,3 +259,6 @@ changes = applier.apply(patch)
 for change in changes:
     print(f"{change['type']}: {change['path']}")
 ```
+
+For update operations, each change entry also includes a capped unified `diff` of the updated
+file, which the `apply_patch` tool surfaces to the model in its result.

@@ -19,7 +19,7 @@ For gRPC export also install `opentelemetry-exporter-otlp-proto-grpc`.
 
 ## Configuration
 
-Add a `[tracing]` section to `~/.config/ankaloop/config.toml` (or the project config):
+Add a `[tracing]` section to `~/.config/ankaloop/config.toml`:
 
 ```toml
 [tracing]

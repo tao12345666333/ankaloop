@@ -72,7 +72,7 @@ pre-commit run --all-files
 ## Development Guidelines
 
 - Target Python 3.11+ and use modern type hints.
-- Follow PEP 8; Ruff enforces formatting and a 100-character line length.
+- Follow PEP 8; Ruff enforces formatting and linting (configuration in `.ruff.toml`).
 - Add focused pytest coverage for fixes and behavior changes.
 - Use `logging` rather than `print` for runtime diagnostics.
 - Keep shared slash-command behavior in `src/ankaloop/interaction.py` so CLI, server, and Telegram
@@ -92,13 +92,16 @@ ankaloop/
 │   ├── config.py        # TOML configuration
 │   ├── interaction.py   # Shared slash-command behavior
 │   ├── tools.py         # Built-in tools and registry
+│   ├── acp/             # ACP server for editor clients (optional extra)
 │   ├── client/          # Embedded, HTTP, and WebSocket clients
+│   ├── prompts/         # Prompt templates and PromptManager
 │   ├── progressive/     # Progressive context management
-│   ├── protocol/        # HTTP/WebSocket adapters and converters
-│   ├── server/          # HTTP/WebSocket server
-│   └── telegram/        # Telegram integration
+│   ├── server/          # HTTP/WebSocket server and routes
+│   ├── telegram/        # Telegram integration (optional extra)
+│   └── tracing/         # OpenTelemetry tracing (optional extra)
 ├── tests/               # Pytest suite
 ├── docs/                # User-facing docs (api/, architecture/, design/ for internal specs)
+├── deploy/              # Docker, Kubernetes, VM, and GMI deployment files
 ├── examples/            # Example agents, commands, hooks, skills, and plugins
 ├── .github/workflows/   # CI and release workflows
 └── pyproject.toml       # Package metadata and tool configuration

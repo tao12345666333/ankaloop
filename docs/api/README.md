@@ -1,10 +1,11 @@
 # AnkaLoop API Reference
 
-> **Version**: 1.0.0
 > **Base URL**: `http://localhost:8080/api/v1`
-> **OpenAPI Spec**: `/openapi.json`
+> **OpenAPI Spec**: `/openapi.json` (interactive docs at `/docs`)
 
-This document provides comprehensive API documentation for the AnkaLoop Server HTTP REST API, WebSocket API, and SSE event streams.
+This document describes the AnkaLoop Server HTTP REST API, WebSocket API, and SSE event
+streams. Response examples show the payload shapes; version strings are illustrative, and
+`/health` reports the running server's version.
 
 ## Table of Contents
 
@@ -14,19 +15,49 @@ This document provides comprehensive API documentation for the AnkaLoop Server H
   - [Sessions](#sessions)
   - [Tools](#tools)
   - [Agents](#agents)
-  - [Events](#events)
+  - [Events (SSE)](#events-sse)
 - [WebSocket API](#websocket-api)
 - [Error Handling](#error-handling)
+- [SDK Usage](#sdk-usage)
+- [Rate Limiting and CORS](#rate-limiting-and-cors)
 
 ---
 
 ## Authentication
 
-**Current**: No authentication required (local use only)
+Authentication is disabled by default and listens on loopback (`127.0.0.1`). Enable it with
+an API key in the server config:
 
-**Planned** (Phase 5):
-- API Key authentication via `X-API-Key` header
-- JWT token support for web clients
+```toml
+[server.auth]
+enabled = true
+api_key = "replace-with-a-secret"
+```
+
+or start the server with `anka serve --api-key ...` (or `ANKA_API_KEY=...`). Binding to a
+non-loopback host requires authentication to be enabled.
+
+When enabled, every `/api/v1/` route except `/api/v1/health` requires one of:
+
+- `Authorization: Bearer <api_key>`
+- `X-API-Key: <api_key>`
+
+The WebSocket handshake at `/ws` requires the same header; an invalid or missing key closes
+the connection with code `1008`.
+
+Missing or wrong credentials return:
+
+```json
+{
+  "error": "Invalid or missing API key",
+  "code": "UNAUTHORIZED"
+}
+```
+
+with status `401` and `WWW-Authenticate: Bearer`.
+
+The server does not terminate TLS itself. Put it behind a TLS reverse proxy when exposing it
+beyond loopback.
 
 ---
 
@@ -36,13 +67,13 @@ This document provides comprehensive API documentation for the AnkaLoop Server H
 
 #### GET `/health`
 
-Check server health status.
+Check server health. This route does not require authentication.
 
 **Response** `200 OK`:
 ```json
 {
   "healthy": true,
-  "version": "0.8.0",
+  "version": "0.20.0",
   "uptime_seconds": 3600.5
 }
 ```
@@ -55,34 +86,48 @@ Get server information and capabilities.
 ```json
 {
   "name": "ankaloop-server",
-  "version": "0.8.0",
+  "version": "0.20.0",
   "protocol_version": "1.0",
   "capabilities": ["sessions", "streaming", "websocket", "sse", "tools", "agents"],
-  "agents": ["default"],
+  "agents": ["coder", "explorer", "planner", "focused_coder"],
   "tools_count": 15
 }
 ```
 
 #### GET `/status`
 
-Get detailed server status including connection stats.
+Get detailed server status including session and connection counts.
 
 **Response** `200 OK`:
 ```json
 {
-  "healthy": true,
-  "version": "0.8.0",
+  "timestamp": "2026-01-08T12:00:00.000000",
+  "version": "0.20.0",
   "uptime_seconds": 3600.5,
   "sessions": {
-    "active": 2,
-    "total": 5
+    "total": 2,
+    "busy": 1,
+    "idle": 1,
+    "max": 100
   },
   "connections": {
-    "websocket": 3,
-    "sse": 1
+    "global_connections": 1,
+    "session_connections": {"a1b2c3d4": 1},
+    "total_sessions_with_clients": 1,
+    "total_connections": 2
+  },
+  "config": {
+    "host": "127.0.0.1",
+    "port": 8080,
+    "work_dir": "/path/to/project"
   }
 }
 ```
+
+#### GET `/connections`
+
+Get WebSocket connection counts (`timestamp`, `global_connections`,
+`session_connections`, `total_sessions_with_clients`, `total_connections`).
 
 ---
 
@@ -90,29 +135,31 @@ Get detailed server status including connection stats.
 
 #### POST `/sessions`
 
-Create a new session.
+Create a new session. Request body is optional.
 
 **Request Body**:
 ```json
 {
   "cwd": "/path/to/project",
-  "agent_name": "default"
+  "agent_name": "coder",
+  "session_id": "my-session"
 }
 ```
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `cwd` | string | No | Working directory for the session |
-| `agent_name` | string | No | Agent to use (defaults to "default") |
+| `agent_name` | string | No | Agent to use (defaults to the server's `default_agent`) |
+| `session_id` | string | No | Request a specific session ID |
 
-**Response** `201 Created`:
+**Response** `200 OK`:
 ```json
 {
   "id": "a1b2c3d4",
   "created_at": "2026-01-08T12:00:00Z",
   "updated_at": "2026-01-08T12:00:00Z",
   "cwd": "/path/to/project",
-  "agent_name": "default",
+  "agent_name": "coder",
   "status": "idle",
   "message_count": 0,
   "token_usage": {
@@ -123,6 +170,12 @@ Create a new session.
   "queued_count": 0
 }
 ```
+
+Session `status` is one of `idle`, `busy`, `cancelled`, or `error`.
+
+**Errors**:
+- `409` when the requested `session_id` already exists (`SESSION_ALREADY_EXISTS`)
+- `429` when `max_sessions` is reached (`MAX_SESSIONS_REACHED`)
 
 #### GET `/sessions`
 
@@ -137,7 +190,7 @@ List all active sessions.
       "created_at": "2026-01-08T12:00:00Z",
       "updated_at": "2026-01-08T12:30:00Z",
       "cwd": "/path/to/project",
-      "agent_name": "default",
+      "agent_name": "coder",
       "status": "idle",
       "message_count": 10,
       "token_usage": {
@@ -152,82 +205,108 @@ List all active sessions.
 }
 ```
 
-#### GET `/sessions/{id}`
+#### GET `/sessions/{session_id}`
 
 Get details for a specific session.
 
-**Path Parameters**:
+*Path Parameters*:
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `id` | string | Session ID |
+| `session_id` | string | Session ID |
 
 **Response** `200 OK`: Session object (same as above)
 
 **Response** `404 Not Found`:
 ```json
 {
-  "error": "Session not found: a1b2c3d4",
-  "code": "SESSION_NOT_FOUND",
-  "details": {"session_id": "a1b2c3d4"}
+  "detail": {
+    "error": "Session not found: a1b2c3d4",
+    "code": "SESSION_NOT_FOUND"
+  }
 }
 ```
 
-#### DELETE `/sessions/{id}`
+#### DELETE `/sessions/{session_id}`
 
 Delete a session.
 
-**Response** `204 No Content`
+**Response** `200 OK`:
+```json
+{
+  "status": "deleted",
+  "session_id": "a1b2c3d4"
+}
+```
 
-#### POST `/sessions/{id}/prompt`
+#### POST `/sessions/{session_id}/prompt`
 
-Send a prompt to a session and return its status or complete response as JSON.
+Send a prompt to a session and wait for the final response. For incremental output, use
+`/prompt/stream`.
 
 **Request Body**:
 ```json
 {
   "content": "Help me refactor this code",
   "priority": "normal",
-  "stream": true,
   "conflict_strategy": "queue"
 }
 ```
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `content` | string | Yes | The prompt content |
-| `priority` | string | No | Message priority: `low`, `normal`, `high`, `urgent` |
-| `stream` | boolean | No | Whether to stream the response (default: `true`) |
-| `conflict_strategy` | string | No | Strategy when session is busy: `queue` (wait for queue, default) or `reject` (fail immediately with 409 Conflict) |
+| `content` | string | Yes | Prompt content; leading slash commands are routed by the interaction layer |
+| `priority` | string | No | `low`, `normal` (default), `high`, or `urgent` |
+| `conflict_strategy` | string | No | `queue` (default) or `reject` when the session is busy |
+| `stream` | boolean | No | Accepted by the model (default `true`); this endpoint still returns the final response |
+| `channel` | string | No | Origin channel (for example `cli` or `telegram`) |
+| `metadata` | object | No | Optional channel metadata |
 
-**Response** `200 OK` (`application/json`):
+**Response** `200 OK`:
 ```json
 {
   "session_id": "a1b2c3d4",
-  "message_id": "turn-123",
+  "message_id": "msg-0123456789ab",
   "status": "complete",
+  "position": null,
   "response": "I'll help you refactor...",
-  "reasoning_content": null
+  "reasoning_content": null,
+  "command": null,
+  "new_session_id": null,
+  "trace_id": null
 }
 ```
 
-`reasoning_content` carries the model's reasoning trace when it is exposed separately
-(the default). It is `null` when the model produced no reasoning or when
-`[chat] reasoning_as_content = true` folds reasoning into `response` instead.
+`status` is one of:
 
-**Response** `409 Conflict`:
+- `complete` — the turn finished; `response` holds the final answer.
+- `queued` — the session was busy and the prompt was queued; `position` is its 1-based queue
+  position.
+- `handled` — the prompt was a slash command handled by the interaction layer; `command`
+  holds the command event type and `response` any command output. Switching or creating a
+  session sets `session_id` (and `new_session_id` for `/new`).
+
+`reasoning_content` carries the model's reasoning trace when it is exposed separately; it is
+`null` when the model produced no reasoning or when `[chat] reasoning_as_content = true` folds
+reasoning into `response`. `trace_id` is the turn's hex trace ID when tracing is enabled.
+
+**Response** `409 Conflict` (busy session with `conflict_strategy="reject"`):
 ```json
 {
-  "error": "Session is busy: a1b2c3d4",
-  "code": "SESSION_BUSY",
-  "details": {"session_id": "a1b2c3d4"}
+  "detail": {
+    "error": "Session is busy, prompt rejected",
+    "code": "SESSION_BUSY",
+    "session_id": "a1b2c3d4"
+  }
 }
 ```
 
-#### POST `/sessions/{id}/prompt/stream`
+#### POST `/sessions/{session_id}/prompt/stream`
 
-Submit a runtime-owned turn and receive newline-delimited JSON frames as output is produced. HTTP
-disconnect only stops the relay; it does not cancel the turn. Use the returned `turn_id` with the
-turn status endpoint after disconnecting.
+Submit a runtime-owned turn and receive newline-delimited JSON frames as output is produced.
+The response has media type `application/x-ndjson`. HTTP disconnect only stops the relay; the
+turn keeps running, and the returned `turn_id` can be queried with the turn status endpoint.
+
+**Request Body**: same fields as `POST /sessions/{session_id}/prompt`.
 
 ```jsonl
 {"type":"start","turn_id":"turn-123","session_id":"a1b2c3d4","status":"running"}
@@ -238,19 +317,17 @@ turn status endpoint after disconnecting.
 {"type":"complete","turn_id":"turn-123","status":"completed"}
 ```
 
-The shared HTTP/WebSocket frame types are `start`, `reasoning`, `chunk`, `tool`,
-`stream.dropped`, `error`, and `complete`. `reasoning` frames carry the model's reasoning
-trace on their own channel; `chunk` frames carry answer content only. Reasoning frames appear
-only when the model emits reasoning and `[chat] reasoning_as_content` is left at its default
-`false`.
+Shared frame types are `start`, `reasoning`, `chunk`, `tool`, `stream.dropped`, `ping`,
+`error`, and `complete`. The `start` frame's `status` is the turn status (`queued` or
+`running`). `reasoning` frames carry the model's reasoning trace on their own channel;
+`chunk` frames carry answer content only. `tool` frames have an `event` of `call_start`,
+`call_complete`, or `call_error` plus tool details.
 
-Delta frames are coalesced. Adjacent `chunk` and `reasoning` fragments are joined and written
+Delta frames are coalesced: adjacent `chunk` and `reasoning` fragments are joined and written
 at most once every ~16 ms, and buffered content is always written before a `tool` frame and
-before the terminal frame, so a model that emits one fragment per token cannot force thousands
-of frames per second. The first fragment of a burst is written immediately, so coalescing adds
-no latency to the start of a response.
+before the terminal frame.
 
-If a consumer falls far enough behind that the server has to discard delta frames, the stream
+If a consumer falls far enough behind that the server discards delta frames, the stream
 carries a `stream.dropped` frame with the number of delta frames discarded since the previous
 one, and the turn keeps running:
 
@@ -258,32 +335,72 @@ one, and the turn keeps running:
 {"type":"stream.dropped","turn_id":"turn-123","count":42}
 ```
 
-`tool`, `error`, and `complete` frames are never discarded, so a consumer can always tell a
-gap in content from a failed turn. Consumers should ignore unknown frame types.
-
-When a turn produces no events for `stream_keepalive_seconds` (server configuration, default 15s),
-the stream emits a keepalive frame so proxies and clients with read timeouts do not drop healthy
-connections during long tool executions:
+When a turn produces no events for `stream_keepalive_seconds` (default 15 s), the stream emits
+a keepalive frame:
 
 ```jsonl
 {"type":"ping","turn_id":"turn-123"}
 ```
 
-Consumers should ignore unknown frame types. With keepalives, a bounded read timeout is safe: a
-silent gap longer than the keepalive interval means the connection is dead, not that the turn is
-still working. The Python client can also relax its side with two separate knobs on `HTTPClient`
-and `AnkaloopClient` (`WebSocketClient` streaming only): `stream_timeout` bounds the gap between
-frames of streaming prompts, while `prompt_timeout` bounds the entire wait of non-streaming
-prompts until the turn completes. Both accept seconds, an `httpx.Timeout`, or `None` to wait
-indefinitely; prompt timeouts raise `StreamTimeoutError` (a `PromptError` subclass).
+Terminal failure and cancellation frames use the same shape:
 
-#### GET `/sessions/{id}/turns/{turn_id}`
+```jsonl
+{"type":"error","turn_id":"turn-123","error":"...","code":"TURN_CANCELLED","retryable":false,"details":{}}
+```
 
-Return the state and terminal result, when available, of a runtime-retained turn. The
-result includes `reasoning_content` alongside `response` when the turn produced a
-separate reasoning trace.
+Consumers should ignore unknown frame types. The Python client maps these frames to
+`ResponseChunk` objects; `HTTPClient` and `AnkaloopClient` also accept `stream_timeout` (max
+gap between stream frames) and `prompt_timeout` (total wait for non-streaming prompts). Both
+accept seconds, an `httpx.Timeout`, or `None`; prompt timeouts raise `StreamTimeoutError`
+(a `PromptError` subclass).
 
-#### POST `/sessions/{id}/cancel`
+If the prompt is a slash command, the stream emits `start`, the interaction event frames, and
+then `complete`.
+
+#### GET `/sessions/{session_id}/turns/{turn_id}`
+
+Return the state and terminal result of a runtime-retained turn.
+
+**Response** `200 OK`:
+```json
+{
+  "session_id": "a1b2c3d4",
+  "turn_id": "turn-123",
+  "status": "completed",
+  "response": "Done.",
+  "reasoning_content": null,
+  "error": null,
+  "error_envelope": null
+}
+```
+
+When the turn failed or was cancelled, `error` is a string and `error_envelope` holds
+`{code, message, retryable, details}`. Returns `404` with `SESSION_NOT_FOUND` or
+`TURN_NOT_FOUND` when the session or turn is unknown.
+
+#### POST `/sessions/{session_id}/steer`
+
+Add an instruction to the active turn's next LLM request without starting a new turn.
+
+**Request Body**:
+```json
+{
+  "content": "Use pytest instead of unittest"
+}
+```
+
+**Response** `200 OK`:
+```json
+{
+  "session_id": "a1b2c3d4",
+  "accepted": true
+}
+```
+
+`accepted` is `false` when no turn is active. Empty content returns `400` with `EMPTY_STEER`;
+an unknown session returns `404` with `SESSION_NOT_FOUND`.
+
+#### POST `/sessions/{session_id}/cancel`
 
 Cancel the current operation in a session.
 
@@ -294,11 +411,62 @@ Cancel the current operation in a session.
 }
 ```
 
+Set `force` to `true` to also clear queued prompts.
+
 **Response** `200 OK`:
 ```json
 {
-  "message": "Cancellation requested",
+  "status": "cancelled",
   "session_id": "a1b2c3d4"
+}
+```
+
+#### GET `/sessions/{session_id}/history`
+
+Get conversation history for a session.
+
+**Query Parameters**:
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `limit` | integer | 50 | Number of most recent messages to return (1–200) |
+
+**Response** `200 OK`:
+```json
+{
+  "session_id": "a1b2c3d4",
+  "messages": [],
+  "total": 0,
+  "returned": 0
+}
+```
+
+#### DELETE `/sessions/{session_id}/history`
+
+Clear conversation history for a session.
+
+**Response** `200 OK`:
+```json
+{
+  "status": "cleared",
+  "session_id": "a1b2c3d4"
+}
+```
+
+#### GET `/sessions/{session_id}/timeline`
+
+Get recent durable, metadata-only execution events for a session.
+
+**Query Parameters**:
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `limit` | integer | 100 | Maximum number of events (1–1000) |
+
+**Response** `200 OK`:
+```json
+{
+  "session_id": "a1b2c3d4",
+  "events": [],
+  "returned": 0
 }
 ```
 
@@ -308,7 +476,7 @@ Cancel the current operation in a session.
 
 #### GET `/tools`
 
-List all available tools.
+List all available tools (built-in and MCP).
 
 **Response** `200 OK`:
 ```json
@@ -316,11 +484,11 @@ List all available tools.
   "tools": [
     {
       "name": "read_file",
-      "description": "Read the contents of a file",
+      "description": "Read a text file from the local workspace...",
       "parameters": {
         "type": "object",
         "properties": {
-          "path": {"type": "string", "description": "File path to read"}
+          "path": {"type": "string", "description": "Path to file"}
         },
         "required": ["path"]
       },
@@ -329,13 +497,39 @@ List all available tools.
     {
       "name": "mcp__filesystem__read_file",
       "description": "Read file via MCP",
-      "parameters": {...},
+      "parameters": {},
       "source": "mcp"
     }
   ],
-  "total": 15
+  "total": 2
 }
 ```
+
+`source` is `builtin` or `mcp`.
+
+#### GET `/tools/categories`
+
+List tools grouped by category (`file`, `code`, `shell`, `web`, `mcp`, `other`).
+
+**Response** `200 OK`:
+```json
+{
+  "categories": {
+    "file": ["read_file", "write_file", "apply_patch"],
+    "code": ["grep"],
+    "shell": ["bash"],
+    "web": ["web_search", "web_fetch"],
+    "mcp": [],
+    "other": ["think", "todo", "memory"]
+  },
+  "total": 10
+}
+```
+
+#### GET `/tools/{tool_name}`
+
+Get details for a specific tool (same `ToolInfo` shape as an entry in `/tools`).
+Returns `404` with `TOOL_NOT_FOUND` when the tool does not exist.
 
 ---
 
@@ -350,38 +544,63 @@ List available agents.
 {
   "agents": [
     {
-      "name": "default",
-      "description": "Default AnkaLoop agent with full capabilities",
+      "name": "coder",
+      "description": "Main coding agent with full capabilities",
       "mode": "primary",
-      "tools_count": 15
+      "tools_count": 0
     },
     {
-      "name": "code-reviewer",
-      "description": "Specialized agent for code review",
+      "name": "explorer",
+      "description": "Fast codebase exploration agent (read-only)",
       "mode": "subagent",
-      "tools_count": 5
+      "tools_count": 4
     }
   ],
   "total": 2
 }
 ```
 
-#### GET `/agents/{name}`
+Built-in agents are `coder` (primary) and the subagents `explorer`, `planner`, and
+`focused_coder`. Custom agents from the agent registry are included as well. A `tools_count`
+of `0` means the agent does not restrict its tool list (for example the primary `coder` agent).
+
+#### GET `/agents/{agent_name}`
 
 Get details for a specific agent.
 
 **Response** `200 OK`:
 ```json
 {
-  "name": "default",
-  "description": "Default AnkaLoop agent with full capabilities",
-  "mode": "primary",
-  "tools_count": 15,
-  "system_prompt": "You are a helpful coding assistant...",
-  "max_steps": 25,
-  "tools": ["read_file", "write_file", "bash", ...]
+  "name": "explorer",
+  "description": "Fast codebase exploration agent (read-only)",
+  "mode": "subagent",
+  "max_steps": 100,
+  "system_prompt_preview": "You are AnkaLoop Explorer...",
+  "tools": ["read_file", "grep", "glob", "think"],
+  "excluded_tools": ["write_file", "apply_patch", "bash"],
+  "can_delegate": false
 }
 ```
+
+#### GET `/agents/{agent_name}/spec`
+
+Get the full agent specification, including the complete `system_prompt`.
+
+**Response** `200 OK`:
+```json
+{
+  "name": "explorer",
+  "mode": "subagent",
+  "description": "Fast codebase exploration agent (read-only)",
+  "max_steps": 100,
+  "system_prompt": "You are AnkaLoop Explorer...",
+  "tools": ["read_file", "grep", "glob", "think"],
+  "excluded_tools": ["write_file", "apply_patch", "bash"],
+  "can_delegate": false
+}
+```
+
+Unknown agents return `404` with `AGENT_NOT_FOUND`.
 
 ---
 
@@ -389,31 +608,62 @@ Get details for a specific agent.
 
 #### GET `/events`
 
-Global event stream (Server-Sent Events).
+Global Server-Sent Events stream (`text/event-stream`).
 
-**Headers**:
-- `Accept: text/event-stream`
+#### GET `/sessions/{session_id}/events`
 
-**Event Types**:
+Session-specific Server-Sent Events stream with the same event format, filtered to one
+session. If the session does not exist, the stream emits a single `error` event:
+
 ```
-event: session.created
-data: {"session_id": "a1b2c3d4", "timestamp": "..."}
+event: error
+data: {"type":"error","error":"Session not found: missing","code":"SESSION_NOT_FOUND"}
+```
 
-event: message.chunk
-data: {"session_id": "a1b2c3d4", "content": "Hello", "done": false}
+#### Event format
+
+On connect, the stream sends a `connected` event:
+
+```
+event: connected
+data: {"type":"connected","session_id":null,"timestamp":"2026-01-08T12:00:00.000000","payload":{}}
+```
+
+Subsequent events use the event type as the SSE event name and a `ServerEvent` JSON object as
+the data:
+
+```
+event: session.status_changed
+data: {"type":"session.status_changed","session_id":"a1b2c3d4","timestamp":"...","payload":{"status":"busy","turn_id":"turn-123"}}
 
 event: tool.call_start
-data: {"session_id": "a1b2c3d4", "tool_name": "read_file", "arguments": {...}}
-
-event: tool.call_complete
-data: {"session_id": "a1b2c3d4", "tool_name": "read_file", "result": "..."}
+data: {"type":"tool.call_start","session_id":"a1b2c3d4","timestamp":"...","payload":{"tool_name":"read_file","arguments":{...}}}
 ```
 
-#### GET `/sessions/{id}/events`
+If no event arrives for 30 seconds, the server sends a heartbeat:
 
-Session-specific event stream.
+```
+event: heartbeat
+data: {"type":"heartbeat","timestamp":"..."}
+```
 
-Same event format as global events, but filtered to the specific session.
+Event types currently emitted by the server include:
+
+| Event Type | Description |
+|------------|-------------|
+| `session.status_changed` | Session status changed; also used for create/delete/error transitions (`status` is `created`, `deleted`, `error`, or a session status) |
+| `prompt.received` | Prompt received (includes a truncated `content_preview` for multi-client sync) |
+| `prompt.started` | Prompt processing started |
+| `prompt.queued` | Prompt queued because the session was busy |
+| `prompt.rejected` | Prompt rejected by conflict handling |
+| `tool.call_start` | Tool execution started (`tool_name`, `arguments`) |
+| `tool.call_complete` | Tool execution completed (`tool_name`, `success`, `duration_ms`) |
+| `tool.call_error` | Tool execution failed (`tool_name`, `success`, `duration_ms`) |
+| `message.chunk` | Assistant text chunk (`content`) |
+| `agent.thinking` | Model reasoning trace (`content`) |
+
+SSE is a notification channel; it does not carry the complete turn output. Use
+`POST /sessions/{id}/prompt/stream` or the WebSocket API for streaming prompt responses.
 
 ---
 
@@ -425,61 +675,70 @@ Same event format as global events, but filtered to the specific session.
 ws://localhost:8080/ws?session_id={session_id}
 ```
 
-### Message Format
+`session_id` is optional and pre-binds the connection to a session for event delivery. When
+authentication is enabled, the handshake must include `Authorization: Bearer <key>` or
+`X-API-Key: <key>`; otherwise the server closes with code `1008`.
+
+On connect, the server sends an event frame:
+
+```json
+{
+  "type": "event",
+  "timestamp": "2026-01-08T12:00:00.000000",
+  "payload": {
+    "kind": "connected",
+    "session_id": "a1b2c3d4"
+  }
+}
+```
+
+### Message Envelope
 
 All WebSocket messages follow this structure:
 
 ```typescript
 interface WSMessage {
   type: "request" | "response" | "event" | "error";
-  id?: string;           // Message ID for correlation
-  timestamp: string;     // ISO 8601 timestamp
+  id?: string;           // Request ID for correlation
+  timestamp?: string;    // ISO 8601 timestamp added by the server
   payload: object;       // Message-specific payload
 }
 ```
 
-### Client → Server Messages
-
-#### Send Prompt
+### Client → Server Requests
 
 ```json
 {
   "type": "request",
   "id": "msg-123",
-  "timestamp": "2026-01-08T12:00:00Z",
   "payload": {
     "action": "prompt",
-    "content": "Help me refactor this code",
     "session_id": "a1b2c3d4",
+    "content": "Help me refactor this code",
     "priority": "normal"
   }
 }
 ```
 
-#### Cancel Operation
+Supported `payload.action` values:
 
-```json
-{
-  "type": "request",
-  "id": "msg-124",
-  "timestamp": "2026-01-08T12:00:01Z",
-  "payload": {
-    "action": "cancel",
-    "session_id": "a1b2c3d4",
-    "force": false
-  }
-}
-```
+| Action | Payload fields | Response |
+|--------|----------------|----------|
+| `prompt` | `session_id` (required), `content`, `priority` | Streaming `response` frames for the turn |
+| `cancel` | `session_id` (required), `force` (optional) | `response` with payload `{"action": "cancelled", "session_id": ...}` |
+| `subscribe` | `session_id` (required) | `response` with payload `{"action": "subscribed", "session_id": ...}` |
+| `ping` | — | `response` with payload `{"action": "pong"}` |
 
-### Server → Client Messages
+### Server → Client Responses
 
-#### Text Response (Streaming)
+For a `prompt` request, each response frame wraps the same transport-neutral turn frames used
+by `/prompt/stream` (note the inner `type` lives in `payload`):
 
 ```json
 {
   "type": "response",
   "id": "msg-123",
-  "timestamp": "2026-01-08T12:00:02Z",
+  "timestamp": "2026-01-08T12:00:02.000000",
   "payload": {
     "type": "chunk",
     "turn_id": "turn-123",
@@ -488,13 +747,11 @@ interface WSMessage {
 }
 ```
 
-#### Tool Call Start
-
 ```json
 {
   "type": "response",
   "id": "msg-123",
-  "timestamp": "2026-01-08T12:00:03Z",
+  "timestamp": "2026-01-08T12:00:03.000000",
   "payload": {
     "type": "tool",
     "turn_id": "turn-123",
@@ -506,31 +763,11 @@ interface WSMessage {
 }
 ```
 
-#### Tool Call Complete
-
 ```json
 {
   "type": "response",
   "id": "msg-123",
-  "timestamp": "2026-01-08T12:00:04Z",
-  "payload": {
-    "type": "tool",
-    "turn_id": "turn-123",
-    "event": "call_complete",
-    "tool_name": "read_file",
-    "tool_id": "call_abc123",
-    "success": true
-  }
-}
-```
-
-#### Completion
-
-```json
-{
-  "type": "response",
-  "id": "msg-123",
-  "timestamp": "2026-01-08T12:00:10Z",
+  "timestamp": "2026-01-08T12:00:10.000000",
   "payload": {
     "type": "complete",
     "turn_id": "turn-123",
@@ -539,36 +776,102 @@ interface WSMessage {
 }
 ```
 
-#### Error
+Inner frame types are `start`, `reasoning`, `chunk`, `tool`, `stream.dropped`, `ping`,
+`error`, and `complete`. Slash commands produce `start`, interaction event frames, and
+`complete`.
+
+### Server → Client Errors
+
+Protocol and request errors use an error frame:
 
 ```json
 {
   "type": "error",
   "id": "msg-123",
-  "timestamp": "2026-01-08T12:00:05Z",
+  "timestamp": "2026-01-08T12:00:05.000000",
   "payload": {
-    "error": "Session not found",
-    "code": "SESSION_NOT_FOUND",
-    "session_id": "invalid-id"
+    "error": "Session not found: invalid-id",
+    "code": "SESSION_NOT_FOUND"
   }
 }
 ```
+
+Error codes include `SESSION_NOT_FOUND`, `MISSING_SESSION_ID`, `UNKNOWN_ACTION`, and
+turn-level codes such as `TURN_CANCELLED` or `AGENT_ERROR` (with `retryable` and `details`).
+
+### Server → Client Events
+
+Unsolicited events pushed to subscribers (session status, tool events, prompt lifecycle,
+message chunks, agent thinking) use an `event` frame. In event frames the event name is in
+`payload.kind`:
+
+```json
+{
+  "type": "event",
+  "timestamp": "2026-01-08T12:00:06.000000",
+  "payload": {
+    "kind": "session.status_changed",
+    "session_id": "a1b2c3d4",
+    "status": "busy",
+    "turn_id": "turn-123"
+  }
+}
+```
+
+Connections have a bounded outbound queue; a client that falls too far behind is closed with
+code `1013` (slow consumer).
 
 ---
 
 ## Error Handling
 
-### Error Response Format
+### HTTP Errors
 
-All errors follow this format:
+Route-level errors raised by the server are returned by FastAPI under `detail`:
 
 ```json
 {
-  "error": "Human-readable error message",
-  "code": "ERROR_CODE",
-  "details": {
-    // Additional error context
+  "detail": {
+    "error": "Human-readable error message",
+    "code": "ERROR_CODE"
   }
+}
+```
+
+Authentication failures come from the auth middleware and are not wrapped:
+
+```json
+{
+  "error": "Invalid or missing API key",
+  "code": "UNAUTHORIZED"
+}
+```
+
+Provider failures return a top-level error object with retry metadata:
+
+```json
+{
+  "error": "Rate limit exceeded",
+  "code": "PROVIDER_RATE_LIMIT",
+  "retryable": true,
+  "upstream_status": 429
+}
+```
+
+| Provider error kind | HTTP status | Code |
+|---------------------|-------------|------|
+| `context_overflow` | 400 | `PROVIDER_CONTEXT_OVERFLOW` |
+| `rate_limit` | 503 | `PROVIDER_RATE_LIMIT` |
+| `timeout` | 504 | `PROVIDER_TIMEOUT` |
+| Any other kind (`auth`, `connection`, `server`, `invalid_request`, `protocol`, `incomplete_stream`, `unknown`) | 502 | `PROVIDER_<KIND>` |
+
+Uncaught server exceptions return `500`:
+
+```json
+{
+  "error": "Internal error message",
+  "code": "INTERNAL_ERROR",
+  "details": null
 }
 ```
 
@@ -576,47 +879,21 @@ All errors follow this format:
 
 | Code | HTTP Status | Description |
 |------|-------------|-------------|
-| `BAD_REQUEST` | 400 | Invalid request format |
-| `VALIDATION_ERROR` | 400 | Request validation failed |
-| `INVALID_JSON` | 400 | Malformed JSON |
-| `UNAUTHORIZED` | 401 | Authentication required |
-| `FORBIDDEN` | 403 | Access denied |
-| `NOT_FOUND` | 404 | Resource not found |
+| `EMPTY_STEER` | 400 | Empty steer instruction |
+| `UNAUTHORIZED` | 401 | Authentication required or invalid API key |
 | `SESSION_NOT_FOUND` | 404 | Session not found |
+| `TURN_NOT_FOUND` | 404 | Turn not found |
 | `TOOL_NOT_FOUND` | 404 | Tool not found |
 | `AGENT_NOT_FOUND` | 404 | Agent not found |
-| `CONFLICT` | 409 | Resource conflict |
-| `SESSION_BUSY` | 409 | Session is busy |
-| `RATE_LIMITED` | 429 | Too many requests |
-| `INTERNAL_ERROR` | 500 | Internal server error |
-| `LLM_ERROR` | 500 | LLM API error |
-| `TOOL_ERROR` | 500 | Tool execution error |
-| `MCP_ERROR` | 500 | MCP server error |
-| `TIMEOUT` | 504 | Operation timed out |
+| `SESSION_ALREADY_EXISTS` | 409 | Requested session ID already exists |
+| `SESSION_BUSY` | 409 | Session is busy and `conflict_strategy` is `reject` |
+| `MAX_SESSIONS_REACHED` | 429 | Server reached `max_sessions` |
+| `INTERNAL_ERROR` | 500 | Unhandled server error |
+| `PROVIDER_*` | 400/502/503/504 | Model provider failure (see table above) |
+| `TURN_CANCELLED` | stream/WS frame | Turn was cancelled |
+| `AGENT_ERROR` | stream/WS frame | Turn failed without a provider kind |
 
----
-
-## Event Types
-
-| Event Type | Description |
-|------------|-------------|
-| `session.created` | New session created |
-| `session.deleted` | Session deleted |
-| `session.status_changed` | Session status changed |
-| `message.start` | Message generation started |
-| `message.chunk` | Message chunk (streaming) |
-| `message.complete` | Message generation complete |
-| `message.error` | Error during message generation |
-| `tool.call_start` | Tool execution started |
-| `tool.call_complete` | Tool execution completed |
-| `tool.call_error` | Tool execution failed |
-| `tool.call_limited` | A per-request tool limit was hit; the loop forces a final answer |
-| `agent.thinking` | Agent thinking/planning; also carries model reasoning traces |
-| `agent.idle` | Agent returned to idle |
-| `prompt.received` | Prompt received (for multi-client sync) |
-| `prompt.started` | Prompt processing started |
-| `prompt.queued` | Prompt was queued (session busy) |
-| `prompt.rejected` | Prompt was rejected (conflict) |
+Streaming and WebSocket turn errors also carry `retryable` and `details`.
 
 ---
 
@@ -627,22 +904,40 @@ All errors follow this format:
 ```python
 from ankaloop.client import AnkaloopClient
 
-async with AnkaloopClient("http://localhost:8080") as client:
-    # Create session
+async with AnkaloopClient("http://localhost:8080", api_key=None) as client:
+    # Create a session
     session = await client.create_session(cwd="/my/project")
 
-    # Stream response
-    async for chunk in await session.prompt_stream("Help me refactor"):
+    # Stream response chunks
+    async for chunk in session.prompt_stream("Help me refactor"):
         print(chunk.content, end="")
 
-    # Full response
+    # Or wait for the full response
     response = await session.prompt_full("What did you do?")
+    print(response)
 ```
+
+Pass `api_key="..."` when the server requires authentication. Use `HTTPClient.steer(session_id,
+content)` to send a steer instruction; it returns the same acceptance boolean as the API.
+Streaming chunks are `ResponseChunk` objects with `content`, `chunk_type` (`text`, `reasoning`,
+`tool_call`, `tool_result`, `error`, `complete`), `done`, and `metadata`.
 
 ### TypeScript/JavaScript
 
+Generate TypeScript types from the server's OpenAPI schema with:
+
+```bash
+# Server must be running; uses npx openapi-typescript and falls back to manual generation
+python scripts/generate_types.py --server http://localhost:8080 --output types/ankaloop-api.d.ts
+
+# Force offline manual generation (no npx required)
+python scripts/generate_types.py --manual --server http://localhost:8080 --output types/ankaloop-api.d.ts
+```
+
+Then use them with `fetch`:
+
 ```typescript
-import type { paths, Session } from './types/ankaloop-api';
+import type { paths } from './types/ankaloop-api';
 
 const response = await fetch('http://localhost:8080/api/v1/sessions', {
   method: 'POST',
@@ -650,7 +945,7 @@ const response = await fetch('http://localhost:8080/api/v1/sessions', {
   body: JSON.stringify({ cwd: '/my/project' })
 });
 
-const session: Session = await response.json();
+const session = await response.json();
 ```
 
 ### WebSocket (JavaScript)
@@ -660,8 +955,10 @@ const ws = new WebSocket('ws://localhost:8080/ws?session_id=my-session');
 
 ws.onmessage = (event) => {
   const msg = JSON.parse(event.data);
-  if (msg.type === 'response' && msg.payload.kind === 'text') {
+  if (msg.type === 'response' && msg.payload.type === 'chunk') {
     console.log(msg.payload.content);
+  } else if (msg.type === 'event') {
+    console.log(msg.payload.kind, msg.payload);
   }
 };
 
@@ -670,28 +967,20 @@ ws.send(JSON.stringify({
   id: 'msg-1',
   payload: {
     action: 'prompt',
-    content: 'Hello!',
-    session_id: 'my-session'
+    session_id: 'my-session',
+    content: 'Hello!'
   }
 }));
 ```
 
 ---
 
-## Rate Limiting
+## Rate Limiting and CORS
 
-**Current**: No rate limiting (local use only)
+**Rate limiting**: The server does not implement rate limiting. Run it behind a reverse proxy
+or only on a trusted network; authentication is enforced by the server API key when enabled.
 
-**Planned** (Phase 5):
-- 100 requests/minute per API key
-- 10 concurrent sessions per client
-- Configurable limits
-
----
-
-## CORS
-
-Cross-Origin Resource Sharing is enabled by default for local development:
+**CORS**: Cross-Origin Resource Sharing is enabled by default for local development:
 
 ```toml
 [server.cors]
@@ -699,6 +988,7 @@ enabled = true
 allow_origins = ["http://localhost:*", "http://127.0.0.1:*", "tauri://localhost"]
 allow_methods = ["*"]
 allow_headers = ["*"]
+allow_credentials = true
 ```
 
 To customize, edit `~/.config/ankaloop/config.toml`.

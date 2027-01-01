@@ -198,15 +198,35 @@ import json
 import sys
 
 BLOCKED_PATTERNS = [".env", ".secrets", "credentials", ".ssh/"]
+PATCH_PATH_PREFIXES = (
+    "*** Add File: ",
+    "*** Update File: ",
+    "*** Delete File: ",
+    "*** Move to: ",
+)
+
+
+def paths_from_input(tool_name: str, tool_input: dict) -> list[str]:
+    if tool_name == "write_file":
+        return [str(tool_input.get("path", ""))]
+    if tool_name == "apply_patch":
+        paths = []
+        for line in str(tool_input.get("patch", "")).splitlines():
+            for prefix in PATCH_PATH_PREFIXES:
+                if line.startswith(prefix):
+                    paths.append(line[len(prefix):].strip())
+        return paths
+    return []
+
 
 input_data = json.load(sys.stdin)
 tool_name = input_data.get("tool_name", "")
 tool_input = input_data.get("tool_input", {})
 
-if tool_name in ("write_file", "apply_patch"):
-    file_path = tool_input.get("path", "").lower()
+for file_path in paths_from_input(tool_name, tool_input):
+    lowered = file_path.lower()
     for pattern in BLOCKED_PATTERNS:
-        if pattern in file_path:
+        if pattern in lowered:
             output = {
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",

@@ -10,7 +10,7 @@ progressive context management.
 
 - Python 3.11+ with modern type hints.
 - Follow PEP 8 conventions.
-- Maximum line length is 100 characters, enforced by ruff.
+- Ruff enforces formatting and linting; the configuration lives in `.ruff.toml`.
 - Use dataclasses for configuration and lightweight data structures.
 - Keep public functions and classes documented with docstrings.
 - Use the `logging` module for runtime diagnostics, not `print`.
@@ -22,9 +22,11 @@ progressive context management.
 - Built-in agent types live in `src/ankaloop/multi_agent.py`.
 - Configuration is TOML and is loaded through `src/ankaloop/config.py`.
 - Project rules are loaded from `AGENTS.md` through `src/ankaloop/project_rules.py`.
-- HTTP/WebSocket server code lives under `src/ankaloop/server/`.
-- Client transports live under `src/ankaloop/client/`; protocol conversion code lives under
-  `src/ankaloop/protocol/`.
+- HTTP/WebSocket server code lives under `src/ankaloop/server/`; route handlers are under
+  `src/ankaloop/server/routes/` and shared turn streaming lives in
+  `src/ankaloop/server/turn_stream.py`.
+- Client transports live under `src/ankaloop/client/` (embedded, HTTP, and WebSocket).
+- Prompt templates and rendering live under `src/ankaloop/prompts/`.
 - The ACP server for editor clients lives in `src/ankaloop/acp/` and is a thin adapter over the
   embedded client; it must not keep its own conversation state.
 - Telegram command handling is split between `src/ankaloop/telegram/bot.py` and
@@ -42,8 +44,9 @@ progressive context management.
   truncates large output.
 - Telegram `/new` should create a fresh session, abandon old active work, and clear old queued
   messages.
-- Model provider failures currently bubble up through `AgentExecutionError`; do not assume an
-  AnkaLoop application-level retry exists.
+- Model provider calls retry retryable failures in the agent's provider retry loop using the
+  `[chat]` policy (`max_retries`, `retry_base_delay_seconds`); exhausted failures surface as
+  `AgentExecutionError` (or `ProviderError` from the server API).
 
 ## Testing
 
@@ -69,11 +72,13 @@ src/ankaloop/
 ├── memory.py             # Memory orchestration
 ├── models_db.py          # Model metadata lookup
 ├── project_rules.py      # AGENTS.md loading
+├── runtime.py            # Turn execution, handles, and error envelopes
 ├── acp/                  # ACP server for editor clients (optional extra)
 ├── client/               # Embedded, HTTP, and WebSocket clients
-├── protocol/             # HTTP/WebSocket protocol adapters and converters
+├── prompts/              # Prompt templates and PromptManager
 ├── server/               # HTTP/WebSocket server
 ├── telegram/             # Telegram integration
+├── tracing/              # OpenTelemetry tracing (optional extra)
 └── progressive/          # Progressive context views
 ```
 
@@ -84,9 +89,9 @@ src/ankaloop/
 - `pydantic` for data validation.
 - `httpx` for HTTP clients.
 - `fastapi` and `uvicorn` for the server.
-- `openai` for OpenAI-compatible providers.
+- `any-llm-sdk` for model providers (OpenAI, Anthropic, Gemini, and OpenAI-compatible endpoints).
 - `fastmcp` for MCP integration; `agent-client-protocol` (the `acp` extra) for editor clients.
-- Optional extras provide Anthropic, Telegram, and development dependencies. Install the
+- Optional extras provide `acp`, `telegram`, `tracing`, and `dev` dependencies. Install the
   `dev` and `telegram` extras when running the complete test suite locally.
 
 ## GitHub Safety
