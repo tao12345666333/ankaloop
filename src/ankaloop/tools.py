@@ -28,6 +28,21 @@ class ToolResult:
     metadata: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
 
+    def model_text(self) -> str:
+        """Return what the model should see for this result.
+
+        A failing tool usually explains itself in its output (a test failure, a
+        compiler diagnostic); reporting only ``error`` would hide that output
+        behind an exit code, so the output is kept in front of the error.
+        """
+        if self.success:
+            return self.content
+        error = f"Error: {self.error}" if self.error else "Error: tool call failed"
+        content = (self.content or "").rstrip()
+        if not content.strip() or content.strip() == (self.error or "").strip():
+            return error
+        return f"{content}\n\n{error}"
+
 
 class ToolError(Exception):
     """Base exception for tool errors."""

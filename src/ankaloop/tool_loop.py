@@ -845,15 +845,14 @@ class ToolLoop:
                                     executor=executor,
                                     capability=capability,
                                 )
+                                tool_result_text = tool_result.model_text()
                                 if tool_result.success:
-                                    tool_result_text = tool_result.content
                                     tool_response_data = {
                                         "success": True,
                                         "content": tool_result_text,
                                     }
                                     live_ui.finish_tool(block, success=True, result=tool_result_text)
                                 else:
-                                    tool_result_text = f"Error: {tool_result.error}"
                                     tool_response_data = {
                                         "success": False,
                                         "error": tool_result.error,

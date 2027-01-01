@@ -155,7 +155,7 @@ async def run_memory_review(
                     assert tc.arguments is not None
                     try:
                         tool_result = await tool_executor.execute(tool_name, tc.arguments)
-                        result_text = tool_result.content if tool_result.success else f"Error: {tool_result.error}"
+                        result_text = tool_result.model_text()
                     except Exception as e:
                         result_text = f"Error: {e}"
 

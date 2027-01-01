@@ -15,6 +15,7 @@ from ankaloop.tools import (
     ReadFileTool,
     ThinkTool,
     TodoTool,
+    ToolResult,
     WebFetchTool,
     WebSearchTool,
     get_tool_registry,
@@ -29,6 +30,28 @@ def test_read_file_tool(tmp_path):
     result = tool.execute(path=str(test_file))
     assert result.success
     assert "hello world" in result.content
+
+
+def test_tool_result_model_text_keeps_output_of_a_failed_call():
+    result = ToolResult(success=False, content="3 failed\nAssertionError", error="Command exited with code 1")
+
+    text = result.model_text()
+
+    assert text.startswith("3 failed\nAssertionError")
+    assert text.endswith("Error: Command exited with code 1")
+
+
+def test_tool_result_model_text_does_not_repeat_the_error_as_content():
+    result = ToolResult(success=False, content="same message", error="same message")
+
+    assert result.model_text() == "Error: same message"
+
+
+def test_tool_result_model_text_falls_back_when_error_is_missing():
+    assert ToolResult(success=False, content="").model_text() == "Error: tool call failed"
+    assert ToolResult(success=False, content="partial output").model_text() == (
+        "partial output\n\nError: tool call failed"
+    )
 
 
 def test_bash_tool_simple():
