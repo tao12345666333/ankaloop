@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`apply_patch` shows the changed lines** ([#143](https://github.com/tao12345666333/ankaloop/pull/143)):
+  an update result now prints a capped unified diff of the updated file (`changes[].diff`), so the
+  model can see what its patch did instead of re-reading the file.
+
 - **MCP server directory and on-demand tool discovery**: the system prompt now includes a stable
   list of configured MCP servers (with an optional per-server `description`), and the built-in
   `search_mcp_tools` tool lets the model search or list MCP tools and activate the matches within
