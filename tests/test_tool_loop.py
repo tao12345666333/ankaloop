@@ -1,13 +1,16 @@
 """Tests for ToolLoop turn orchestration."""
 
 import asyncio
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from ankaloop.config import AnkaloopConfig, ChatConfig
+from ankaloop.hooks import HookOutput
 from ankaloop.llm import LLMResponse
 from ankaloop.tool_loop import ANSWER_CONTINUATION_PROMPT, MAX_ANSWER_CONTINUATIONS, ToolLoop
+from ankaloop.tools import create_default_tool_registry
 
 
 def _run_turn(agent: MagicMock, client: MagicMock):
@@ -157,6 +160,54 @@ class TestFinalAnswerCompletion:
         tool_call_messages = [m for m in delta if m.get("tool_calls")]
         assert len(tool_call_messages) == 1
         assert tool_call_messages[0]["content"] == "part1 part2 "
+
+
+class TestFailedToolResult:
+    """A failing tool keeps its output: the model must not see only an exit code."""
+
+    def test_failed_bash_call_reports_output_and_exit_code(self, tmp_path):
+        agent = _make_agent(
+            [
+                LLMResponse(
+                    content="run",
+                    tool_calls=[
+                        {
+                            "id": "c1",
+                            "name": "bash",
+                            "arguments": json.dumps({"command": "echo boom; exit 3"}),
+                        }
+                    ],
+                    stop_reason="tool_calls",
+                ),
+                LLMResponse(content="done", stop_reason="stop"),
+            ]
+        )
+        agent.services.tool_registry = create_default_tool_registry(enable_task=False)
+        agent._run_pre_tool_use_hooks = AsyncMock(return_value=HookOutput())
+        agent._run_post_tool_use_hooks = AsyncMock(return_value=HookOutput())
+
+        cfg = AnkaloopConfig(servers={}, chat=ChatConfig())
+        with patch("ankaloop.tool_loop.get_model_context_window", return_value=200_000):
+            loop = ToolLoop(agent)
+            _text, delta = asyncio.run(
+                loop.enhanced_chat_with_tools(
+                    llm_client=MagicMock(model="test-model"),
+                    messages=[{"role": "user", "content": "hi"}],
+                    tools=[{"type": "function", "function": {"name": "bash"}}],
+                    tool_registry={},
+                    stream=False,
+                    status=MagicMock(),
+                    work_dir=tmp_path,
+                    return_message_delta=True,
+                    cfg=cfg,
+                )
+            )
+
+        tool_messages = [m for m in delta if m.get("role") == "tool"]
+        assert len(tool_messages) == 1
+        content = tool_messages[0]["content"]
+        assert "boom" in content
+        assert content.endswith("Error: Command exited with code 3")
 
 
 class TestToolLoopCompactionAndOverflowRecovery:

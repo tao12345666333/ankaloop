@@ -25,6 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A failing tool call keeps its output** ([#141](https://github.com/tao12345666333/ankaloop/pull/141)):
+  a failed `ToolResult` was rendered to the model as `Error: {error}` only, so a non-zero `bash`
+  exit arrived as `Error: Command exited with code 1` with no stdout/stderr — a failing test run
+  or compiler error was invisible. `ToolResult.model_text()` now returns the output followed by
+  the error (and reports an error that repeats the content only once); the tool loop and memory
+  review both use it.
 - **MCP tools can be triggered by naming their server**: progressive tool selection only treated
   the exact `mcp__<server>__<tool>` alias as an explicit mention, and `mcp__*` tools default to
   `on_demand`, so natural messages such as "用 context 搜索…" or "use context search…" never
