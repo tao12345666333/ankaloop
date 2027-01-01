@@ -76,6 +76,50 @@ async def test_mcp_tools_are_exposed_under_provider_safe_names(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_frozen_tool_set_adds_mcp_tools_when_user_mentions_server(monkeypatch):
+    cfg = AnkaloopConfig(
+        servers={"context": Server(url="https://mcp.example.com/mcp")},
+        chat=ChatConfig(model="unknown-model", mcp_tools_enabled=True),
+        context=ContextConfig(progressive_tools=True, freeze_prompt_prefix=True),
+    )
+    monkeypatch.setattr("ankaloop.agent.load_config", lambda: cfg)
+    monkeypatch.setattr(
+        "ankaloop.agent.list_mcp_tools",
+        AsyncMock(
+            return_value=[
+                {"name": "search", "description": "Search the web", "inputSchema": {"type": "object"}},
+                {"name": "scrape", "description": "Fetch a web page", "inputSchema": {"type": "object"}},
+            ]
+        ),
+    )
+
+    agent = Agent(session_id="mcp-server-mention-freeze-test", ephemeral=True)
+
+    # Turn 1 never mentions the server, so the frozen tool set starts with built-ins only.
+    tools, registry = await agent._build_tools_and_registry(
+        user_input="hello",
+        conversation_history=[{"role": "user", "content": "hello"}],
+        cfg=cfg,
+    )
+    names = {tool["function"]["name"] for tool in tools}
+    assert not any(is_mcp_tool_name(name) for name in names)
+    assert registry == {}
+
+    # Turn 2 names the server naturally; its tools join the frozen set and stay dispatchable.
+    tools, registry = await agent._build_tools_and_registry(
+        user_input="用 context 搜索看看 grok5 的消息",
+        conversation_history=[{"role": "user", "content": "用 context 搜索看看 grok5 的消息"}],
+        cfg=cfg,
+    )
+    names = {tool["function"]["name"] for tool in tools}
+    assert {"mcp__context__search", "mcp__context__scrape"}.issubset(names)
+    assert registry == {
+        "mcp__context__search": ("context", "search"),
+        "mcp__context__scrape": ("context", "scrape"),
+    }
+
+
+@pytest.mark.asyncio
 async def test_prefix_freeze_keeps_system_prompt_and_tool_order_stable_across_turns(monkeypatch, tmp_path):
     """System prompt stays byte-identical and tools stay monotonically pinned & sorted."""
     cfg = AnkaloopConfig(

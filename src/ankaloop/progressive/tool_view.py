@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from typing import Any
 
 from ..mcp_naming import (
     LEGACY_MCP_TOOL_TIER_KEY,
+    MCP_NAME_SEPARATOR,
+    MCP_TOOL_PREFIX,
     MCP_TOOL_TIER_KEY,
     is_mcp_tool_name,
 )
@@ -152,7 +155,35 @@ class ProgressiveToolView:
     @staticmethod
     def _find_explicit_tool_mentions(user_input: str, tool_names: set[str]) -> set[str]:
         lower = user_input.lower()
-        return {name for name in tool_names if name.lower() in lower}
+        mentioned = {name for name in tool_names if name.lower() in lower}
+        # Mentioning an MCP server by name ("use context search", "用 context 搜索")
+        # asks for that server's tools. Only the exact mcp__<server>__<tool> alias
+        # used to count, so natural requests never exposed the tools and could not
+        # expand a frozen tool set. Match the server segment as a distinct word so
+        # server "context" is not selected by "contextual".
+        server_matches: dict[str, bool] = {}
+        for name in tool_names:
+            if name in mentioned:
+                continue
+            server = ProgressiveToolView._mcp_server_name(name)
+            if not server:
+                continue
+            if server not in server_matches:
+                # Do not let the server segment inside a full alias expand to every
+                # tool of that server; the alias itself already matched above.
+                pattern = rf"(?<!mcp__)(?<![a-z0-9]){re.escape(server)}(?![a-z0-9])"
+                server_matches[server] = re.search(pattern, lower) is not None
+            if server_matches[server]:
+                mentioned.add(name)
+        return mentioned
+
+    @staticmethod
+    def _mcp_server_name(tool_name: str) -> str:
+        if not is_mcp_tool_name(tool_name):
+            return ""
+        remainder = tool_name[len(MCP_TOOL_PREFIX) :]
+        server, separator, _ = remainder.partition(MCP_NAME_SEPARATOR)
+        return server.lower() if server and separator else ""
 
     @staticmethod
     def _tool_name(spec: dict[str, Any]) -> str:
