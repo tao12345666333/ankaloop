@@ -1437,6 +1437,8 @@ Example for fixing a bug:
                         summary_parts.append(f"  ~ Updated: {change['path']} -> {target} (+{additions}/-{deletions})")
                     else:
                         summary_parts.append(f"  ~ Updated: {change['path']} (+{additions}/-{deletions})")
+                    for line in change.get("diff", "").splitlines():
+                        summary_parts.append(f"    {line}")
                     total_additions += additions
                     total_deletions += deletions
 
