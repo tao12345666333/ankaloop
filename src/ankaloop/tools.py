@@ -242,6 +242,58 @@ def _truncate_text(value: str, max_chars: int) -> str:
     return value[: max_chars - 16].rstrip() + "\n...[truncated]"
 
 
+MAX_BASH_OUTPUT_CHARS = 6000
+
+
+def truncate_middle(text: str, max_chars: int, *, full_path: str | None = None) -> tuple[str, bool]:
+    """Keep the start and the end of a long output and mark what was dropped.
+
+    The tail gets twice the budget of the head: the line that explains a
+    failure is usually the last thing a command prints, while the first lines
+    say what ran. Cuts prefer line boundaries. The marker reports the omitted
+    character and line counts and, when the full output was saved, its path.
+    """
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text, False
+    head_budget = max_chars // 3
+    tail_budget = max_chars - head_budget
+    head_end = text.rfind("\n", 0, head_budget)
+    head_end = head_end + 1 if head_end >= head_budget // 2 else head_budget
+    tail_window = len(text) - tail_budget
+    tail_newline = text.find("\n", tail_window)
+    tail_start = tail_newline + 1 if 0 <= tail_newline <= tail_window + tail_budget // 2 else tail_window
+    head = text[:head_end]
+    tail = text[tail_start:]
+    omitted = tail_start - head_end
+    first_line = head.count("\n") + 1
+    # The omitted range ends before the tail. If the tail starts at a line
+    # boundary, the newline just before it ends the last omitted line, so do
+    # not count it as the first visible tail line.
+    last_line = text[:tail_start].count("\n")
+    if tail_start > 0 and text[tail_start - 1] != "\n":
+        last_line += 1
+    last_line = max(first_line, last_line)
+    total_lines = text.count("\n") + (0 if text.endswith("\n") else 1)
+    where = ""
+    if full_path:
+        where = (
+            f" Full output ({total_lines} lines): {full_path} — search it with "
+            f"grep -n PATTERN {full_path}, or print a range with sed -n 'START,ENDp' {full_path}."
+        )
+    marker = f"[... {omitted} chars omitted (lines {first_line}-{last_line} of {total_lines}).{where} ...]"
+    if head and not head.endswith("\n"):
+        head += "\n"
+    return f"{head}{marker}\n{tail}", True
+
+
+def collapse_carriage_returns(text: str) -> str:
+    """Keep only the final frame of each redrawn line (progress bars use ``\\r``)."""
+    if "\r" not in text:
+        return text
+    text = text.replace("\r\n", "\n")
+    return "\n".join(line.rsplit("\r", 1)[-1] for line in text.split("\n"))
+
+
 _DEFAULT_EXA_MCP_URL = "https://mcp.exa.ai/mcp"
 _DEFAULT_FIRECRAWL_MCP_URL = "https://mcp.firecrawl.dev/v2/mcp"
 
@@ -1075,7 +1127,7 @@ class ThinkTool(BaseTool):
 class BashTool(BaseTool):
     """Tool for executing bash commands."""
 
-    MAX_OUTPUT_CHARS = 6000
+    MAX_OUTPUT_CHARS = MAX_BASH_OUTPUT_CHARS
 
     @property
     def name(self) -> str:
@@ -1085,7 +1137,8 @@ class BashTool(BaseTool):
     def description(self) -> str:
         return (
             "Execute bash commands. Use for file operations, running scripts, or system commands. "
-            "Output is truncated; for large files prefer rg/head/tail/sed ranges instead of cat."
+            "Long output keeps its start and end, and the full log is saved to a file. "
+            "On timeout only the foreground command is stopped; background jobs (cmd > log 2>&1 &) keep running."
         )
 
     def execute(self, command: str, timeout: int = 30, cwd: str | None = None) -> ToolResult:  # type: ignore[override]
@@ -1105,11 +1158,9 @@ class BashTool(BaseTool):
             output = result.stdout
             if result.stderr:
                 output += f"\n[stderr]\n{result.stderr}"
-            output = output or "(no output)"
+            output = collapse_carriage_returns(output) or "(no output)"
             original_output_length = len(output)
-            truncated = original_output_length > self.MAX_OUTPUT_CHARS
-            if truncated:
-                output = _truncate_text(output, self.MAX_OUTPUT_CHARS)
+            output, truncated = truncate_middle(output, self.MAX_OUTPUT_CHARS)
 
             return ToolResult(
                 success=result.returncode == 0,

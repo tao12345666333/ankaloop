@@ -2,9 +2,13 @@
 
 import asyncio
 import json
+import os
 import shutil
+import signal
 import threading
+import time
 from contextlib import suppress
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -330,6 +334,113 @@ async def test_bash_process_is_terminated_on_cancellation(tmp_path):
         await task
     await asyncio.sleep(0.1)
     assert not (tmp_path / "should-not-exist").exists()
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    # A zombie still answers kill(0) until its parent reaps it.
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    return stat.rsplit(")", 1)[-1].split()[0] != "Z"
+
+
+def _wait_dead(pid: int, timeout: float = 3.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not _alive(pid):
+            return True
+        time.sleep(0.05)
+    return not _alive(pid)
+
+
+@pytest.mark.asyncio
+async def test_bash_returns_while_a_background_job_is_still_running(tmp_path):
+    executor = _executor(tmp_path)
+    command = "python3 -c 'import time; time.sleep(60)' & echo $! > bg.pid; echo started"
+
+    started = time.time()
+    result = await executor.execute("bash", {"command": command, "timeout": 20})
+    elapsed = time.time() - started
+    pid = int((tmp_path / "bg.pid").read_text())
+    try:
+        assert result.success
+        assert "started" in result.content
+        # The background job holds the output file open; the call must not
+        # wait for it until the timeout.
+        assert elapsed < 5
+        assert _alive(pid)
+    finally:
+        with suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+
+
+@pytest.mark.skipif(
+    signal.getsignal(signal.SIGINT) == signal.SIG_IGN,
+    reason="SIGINT is ignored in this process (pytest was started in the background)",
+)
+@pytest.mark.asyncio
+async def test_bash_timeout_stops_the_command_and_leaves_background_jobs_running(tmp_path):
+    executor = _executor(tmp_path)
+    command = (
+        "python3 -c 'import time; time.sleep(60)' >/dev/null 2>&1 & echo $! > bg.pid; echo $$ > shell.pid; sleep 60"
+    )
+
+    result = await executor.execute("bash", {"command": command, "timeout": 1})
+    pid = int((tmp_path / "bg.pid").read_text())
+    shell_pid = int((tmp_path / "shell.pid").read_text())
+    try:
+        assert not result.success
+        assert result.metadata["timed_out"] is True
+        assert "timed out after 1 seconds" in (result.error or "")
+        assert "Background jobs it started" in (result.error or "")
+        assert _wait_dead(shell_pid)
+        assert _alive(pid)
+    finally:
+        with suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+
+
+@pytest.mark.asyncio
+async def test_bash_timeout_stops_everything_when_sigint_is_ignored(tmp_path):
+    executor = _executor(tmp_path)
+    previous = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        result = await executor.execute("bash", {"command": "echo $$ > shell.pid; sleep 30", "timeout": 1})
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+    assert result.metadata["timed_out"] is True
+    assert "may have been stopped too" in (result.error or "")
+    assert _wait_dead(int((tmp_path / "shell.pid").read_text()))
+
+
+@pytest.mark.asyncio
+async def test_bash_long_output_keeps_head_tail_and_saves_the_full_log(tmp_path):
+    executor = _executor(tmp_path)
+    command = "python3 -c \"print('first line'); print('x' * 20000); print('last line')\""
+
+    result = await executor.execute("bash", {"command": command})
+
+    assert result.success
+    assert result.metadata["truncated"] is True
+    assert result.content.startswith("first line")
+    assert result.content.rstrip().endswith("last line")
+    assert "chars omitted" in result.content
+    full_path = result.metadata["full_output_path"]
+    assert full_path in result.content
+    saved = Path(full_path)
+    try:
+        assert "last line" in saved.read_text()
+    finally:
+        saved.unlink()
 
 
 @pytest.mark.asyncio

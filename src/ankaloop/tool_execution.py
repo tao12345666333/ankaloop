@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import itertools
 import json
 import logging
 import os
 import queue
 import signal
+import tempfile
 import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -26,11 +28,66 @@ from .mcp_discovery import (
 )
 from .mcp_naming import is_mcp_tool_name, tier_override_for
 from .task import TaskManager, TaskTool
-from .tools import ToolRegistry, ToolResult
+from .tools import (
+    MAX_BASH_OUTPUT_CHARS,
+    ToolRegistry,
+    ToolResult,
+    collapse_carriage_returns,
+    truncate_middle,
+)
 from .tracing import current_span, set_attributes
 from .tracing import semconv as sc
 
 logger = logging.getLogger(__name__)
+
+_BASH_LOG_DIR = Path(tempfile.gettempdir()) / "ankaloop-bash"
+_bash_log_counter = itertools.count(1)
+
+
+def _new_bash_log_path() -> Path:
+    """A fresh file that receives one bash call's stdout and stderr."""
+    _BASH_LOG_DIR.mkdir(parents=True, exist_ok=True)
+    return _BASH_LOG_DIR / f"run-{os.getpid()}-{next(_bash_log_counter)}.log"
+
+
+def _process_group_members(pgid: int) -> list[int]:
+    """Pids in process group ``pgid`` (Linux ``/proc``; empty when unavailable)."""
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return []
+    members: list[int] = []
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text()
+        except OSError:
+            continue
+        # The comm field can hold spaces and parentheses; the fields after it
+        # are state, ppid, pgrp, ...
+        fields = stat.rsplit(")", 1)[-1].split()
+        if len(fields) > 2 and fields[2] == str(pgid):
+            members.append(int(entry.name))
+    return members
+
+
+def _ignores_sigint(pid: int) -> bool:
+    """Whether ``pid`` ignores SIGINT, which is how a shell marks a background job.
+
+    POSIX: a non-interactive shell starts asynchronous commands (``cmd &``)
+    with SIGINT ignored, and an ignored disposition survives exec.
+    """
+    try:
+        status = Path(f"/proc/{pid}/status").read_text()
+    except OSError:
+        return False
+    for line in status.splitlines():
+        if line.startswith("SigIgn:"):
+            try:
+                return bool(int(line.split()[1], 16) & (1 << (signal.SIGINT - 1)))
+            except (IndexError, ValueError):
+                return False
+    return False
 
 
 class _BoundedDaemonExecutor:
@@ -547,42 +604,108 @@ class ToolExecutor:
         if not isinstance(timeout, int) or isinstance(timeout, bool) or timeout < 1 or timeout > 600:
             return ToolResult(success=False, content="", error="Bash timeout must be between 1 and 600")
 
-        process = await asyncio.create_subprocess_shell(
-            command,
-            cwd=str(self.context.workspace_root),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-        )
+        # stdout and stderr go to a file, not a pipe: a job the command put in
+        # the background (`server > log 2>&1 &`) inherits the descriptor and
+        # may keep writing after the shell exits. With a pipe the call would
+        # block until its timeout on that descriptor and the job would die of
+        # SIGPIPE when the read end is closed.
+        log_path = _new_bash_log_path()
         try:
-            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
-        except TimeoutError:
-            await self._terminate_process(process)
-            return ToolResult(success=False, content="", error=f"Command timed out after {timeout} seconds")
-        except asyncio.CancelledError:
-            await self._terminate_process(process)
-            raise
+            with open(log_path, "wb") as sink:
+                process = await asyncio.create_subprocess_shell(
+                    command,
+                    cwd=str(self.context.workspace_root),
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=sink,
+                    stderr=sink,
+                    start_new_session=True,
+                )
+            timed_out = False
+            kept_background = False
+            try:
+                await asyncio.wait_for(process.wait(), timeout=timeout)
+            except TimeoutError:
+                timed_out = True
+                kept_background = await self._stop_foreground(process)
+            except asyncio.CancelledError:
+                await self._terminate_process(process)
+                raise
+            # A snapshot: background jobs may still be appending to the file.
+            output = log_path.read_text(encoding="utf-8", errors="replace")
+        finally:
+            with contextlib.suppress(OSError):
+                log_path.unlink()
 
-        output = stdout.decode(errors="replace")
-        if stderr:
-            output += f"\n[stderr]\n{stderr.decode(errors='replace')}"
-        output = output or "(no output)"
-        max_chars = 6000
-        truncated = len(output) > max_chars
-        if truncated:
-            half = (max_chars - 40) // 2
-            output = f"{output[:half]}\n... [output truncated] ...\n{output[-half:]}"
+        full_path: str | None = None
+        if len(output) > MAX_BASH_OUTPUT_CHARS:
+            try:
+                snapshot = log_path.with_suffix(".full.log")
+                snapshot.write_text(output, encoding="utf-8")
+                full_path = str(snapshot)
+            except OSError:
+                full_path = None
+        content, truncated = truncate_middle(
+            collapse_carriage_returns(output), MAX_BASH_OUTPUT_CHARS, full_path=full_path
+        )
+        metadata: dict[str, Any] = {
+            "command": command,
+            "exit_code": process.returncode,
+            "cwd": str(self.context.workspace_root),
+            "truncated": truncated,
+            "timed_out": timed_out,
+        }
+        if full_path:
+            metadata["full_output_path"] = full_path
+        if timed_out:
+            background = (
+                "Background jobs it started (cmd > log 2>&1 &) keep running. "
+                if kept_background
+                else "Background jobs it started may have been stopped too, so check any you still need. "
+            )
+            return ToolResult(
+                success=False,
+                content=content,
+                metadata=metadata,
+                error=(
+                    f"Command timed out after {timeout} seconds; the foreground command was stopped. "
+                    f"{background}Re-run with a larger timeout (seconds), or start the long step "
+                    "in the background and read its log."
+                ),
+            )
         return ToolResult(
             success=process.returncode == 0,
-            content=output,
-            metadata={
-                "command": command,
-                "exit_code": process.returncode,
-                "cwd": str(self.context.workspace_root),
-                "truncated": truncated,
-            },
+            content=content,
+            metadata=metadata,
             error=None if process.returncode == 0 else f"Command exited with code {process.returncode}",
         )
+
+    @staticmethod
+    async def _stop_foreground(process: asyncio.subprocess.Process, grace: float = 2.0) -> bool:
+        """Stop the foreground command and leave jobs the shell backgrounded running.
+
+        SIGINT goes to the whole process group: a non-interactive shell starts
+        ``cmd &`` jobs with SIGINT ignored, and an ignored disposition survives
+        exec, so background jobs keep running while the foreground command and
+        the shell stop. Anything left of the foreground is SIGKILLed.
+
+        Returns False when the signals cannot tell the two apart: a process
+        that inherited SIGINT ignored (it was started as a background job)
+        passes that disposition to every child, so the whole group is stopped.
+        """
+        pgid = process.pid
+        distinguish = not _ignores_sigint(os.getpid())
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(pgid, signal.SIGINT if distinguish else signal.SIGTERM)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(process.wait(), timeout=grace)
+        for pid in _process_group_members(pgid):
+            if distinguish and _ignores_sigint(pid):
+                continue
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(process.wait(), timeout=grace)
+        return distinguish
 
     @staticmethod
     async def _terminate_process(process: asyncio.subprocess.Process) -> None:

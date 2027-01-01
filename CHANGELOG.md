@@ -25,6 +25,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`bash` keeps background jobs and both ends of long output**
+  ([#142](https://github.com/tao12345666333/ankaloop/pull/142)): command output now goes to a log
+  file instead of a pipe, so a call no longer blocks until its timeout when a background job holds
+  the descriptor, and the job survives the call. On timeout SIGINT goes to the process group and
+  only what is left of the foreground is SIGKILLed, so servers started with `cmd &` keep running;
+  the timeout result keeps the output produced so far and says what happened. Long output keeps
+  1/3 head and 2/3 tail on line boundaries, the dropped middle is described by character and line
+  counts, the full log is saved to a file named in the marker (`grep -n` / `sed -n` hints), and
+  `\r` redraws collapse to their last frame.
 - **A failing tool call keeps its output** ([#141](https://github.com/tao12345666333/ankaloop/pull/141)):
   a failed `ToolResult` was rendered to the model as `Error: {error}` only, so a non-zero `bash`
   exit arrived as `Error: Command exited with code 1` with no stdout/stderr — a failing test run
