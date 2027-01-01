@@ -31,6 +31,16 @@ def test_load_config():
     assert config.context is None or isinstance(config.context, config_module.ContextConfig)
 
 
+def test_decode_encode_server_description_roundtrip():
+    server = config_module._decode_server(
+        "context",
+        {"url": "https://mcp.example.com/mcp", "description": " Web research tools "},
+    )
+    assert server.description == "Web research tools"
+    encoded = config_module._encode_server(server)
+    assert encoded["description"] == "Web research tools"
+
+
 def test_decode_encode_context_roundtrip():
     raw = {
         "progressive_tools": True,

@@ -6,11 +6,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..mcp_naming import (
-    LEGACY_MCP_TOOL_TIER_KEY,
     MCP_NAME_SEPARATOR,
     MCP_TOOL_PREFIX,
-    MCP_TOOL_TIER_KEY,
+    MCP_TOOL_SEARCH_TOOL_NAME,
     is_mcp_tool_name,
+    tier_override_for,
 )
 from .context_budget import estimate_text_tokens
 from .relevance import RelevanceScorer, ToolTier
@@ -38,6 +38,7 @@ DEFAULT_TOOL_TIERS: dict[str, ToolTier] = {
     "todo": ToolTier.FREQUENT,
     "memory": ToolTier.ON_DEMAND,
     "task": ToolTier.ON_DEMAND,
+    MCP_TOOL_SEARCH_TOOL_NAME: ToolTier.ALWAYS,
 }
 
 
@@ -138,9 +139,7 @@ class ProgressiveToolView:
         )
 
     def _resolve_tier(self, tool_name: str, overrides: dict[str, str]) -> ToolTier:
-        raw_override = overrides.get(tool_name)
-        if not raw_override and is_mcp_tool_name(tool_name):
-            raw_override = overrides.get(MCP_TOOL_TIER_KEY) or overrides.get(LEGACY_MCP_TOOL_TIER_KEY)
+        raw_override = tier_override_for(tool_name, overrides)
         if raw_override:
             try:
                 return ToolTier(raw_override)

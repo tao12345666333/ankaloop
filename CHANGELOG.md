@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **MCP server directory and on-demand tool discovery**: the system prompt now includes a stable
+  list of configured MCP servers (with an optional per-server `description`), and the built-in
+  `search_mcp_tools` tool lets the model search or list MCP tools and activate the matches within
+  the same turn. Activated tools stay pinned for later turns and respect `tool_tiers`; per-server
+  wildcard keys such as `"mcp__context__*": "always"` or `"hidden"` are now supported.
+
 ### Fixed
 
 - **MCP tools can be triggered by naming their server**: progressive tool selection only treated

@@ -259,6 +259,36 @@ def test_progressive_tool_view_requires_whole_mcp_server_name():
     assert not any(name.startswith("mcp__context__") for name in names)
 
 
+def test_progressive_tool_view_supports_per_server_mcp_tier_and_search_tool():
+    scorer = RelevanceScorer()
+    view = ProgressiveToolView(scorer)
+    tools = [
+        _tool_spec("search_mcp_tools", "Discover and activate MCP tools."),
+        _tool_spec("mcp__context__search", "Search the web for current facts."),
+        _tool_spec("mcp__other__lookup", "Look up records in another system."),
+    ]
+
+    result = view.select_tools(
+        tools=tools,
+        user_input="hello",
+        conversation=[],
+        usage=ToolUsageSnapshot(),
+        budget_tokens=10000,
+        relevance_threshold=0.99,
+        tier_overrides={
+            "search_mcp_tools": "hidden",
+            "mcp__context__*": "always",
+            "mcp__other__*": "hidden",
+        },
+    )
+
+    names = {t["function"]["name"] for t in result.selected_tools}
+    assert "mcp__context__search" in names
+    assert "search_mcp_tools" not in names
+    assert "mcp__other__lookup" not in names
+    assert "mcp__other__lookup" in result.excluded_tools
+
+
 def test_progressive_skill_view_falls_back_when_budget_is_small():
     scorer = RelevanceScorer()
     view = ProgressiveSkillView(scorer)

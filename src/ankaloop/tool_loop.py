@@ -64,6 +64,53 @@ class ToolLoop:
     def __init__(self, agent: Agent) -> None:
         self._agent = agent
 
+    def _activate_mcp_tools(
+        self,
+        tool_result: Any,
+        *,
+        tools: list[dict[str, Any]],
+        exposed_tools: set[str],
+        executor: ToolExecutor,
+        capability: ToolCapability,
+    ) -> None:
+        """Add MCP tools discovered by search_mcp_tools to the live request."""
+        metadata = getattr(tool_result, "metadata", None)
+        if not isinstance(metadata, dict):
+            return
+        activated = metadata.get("activated_mcp_tools")
+        if not isinstance(activated, list) or not activated:
+            return
+
+        existing = {str(tool.get("function", {}).get("name", "")) for tool in tools}
+        added: list[str] = []
+        for item in activated:
+            if not isinstance(item, dict):
+                continue
+            alias = item.get("name")
+            spec = item.get("spec")
+            server = item.get("server")
+            inner_name = item.get("tool")
+            if not isinstance(alias, str) or not alias or not isinstance(spec, dict):
+                continue
+            if not isinstance(server, str) or not isinstance(inner_name, str):
+                continue
+            if not capability.allows(alias):
+                continue
+            if alias not in existing:
+                tools.append(spec)
+                exposed_tools.add(alias)
+                existing.add(alias)
+                added.append(alias)
+            executor.mcp_registry[alias] = (server, inner_name)
+            if isinstance(getattr(self._agent, "_pinned_tool_names", None), set):
+                self._agent._pinned_tool_names.add(alias)
+        if added:
+            tools.sort(key=lambda spec: str(spec.get("function", {}).get("name", "")))
+            self._agent._emit_event(
+                "context.tools_activated",
+                {"tools": sorted(added)},
+            )
+
     async def run(
         self,
         messages: list[dict[str, Any]],
@@ -237,6 +284,7 @@ class ToolLoop:
             mcp_registry=tool_registry,
             config=cfg,
             task_manager=self._agent._task_manager,
+            mcp_lister=getattr(self._agent, "_list_mcp_tools", None),
         )
         build_cfg_fn = getattr(self._agent, "_build_compaction_config", None)
         compaction_config = (
@@ -790,6 +838,13 @@ class ToolLoop:
                             # Execute tool
                             try:
                                 tool_result = await executor.execute(tool_name, args)
+                                self._activate_mcp_tools(
+                                    tool_result,
+                                    tools=tools,
+                                    exposed_tools=exposed_tools,
+                                    executor=executor,
+                                    capability=capability,
+                                )
                                 if tool_result.success:
                                     tool_result_text = tool_result.content
                                     tool_response_data = {

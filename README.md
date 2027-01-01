@@ -235,6 +235,7 @@ compact_keep_recent_tokens = 20000
 # HTTP/SSE transport
 [servers.remote]
 url = "https://example.com/mcp"
+description = "Web research and scraping tools"  # optional; shown in the MCP server directory
 
 # stdio transport
 [servers.local]
@@ -244,6 +245,16 @@ args = ["-y", "@some/mcp-server"]
 
 Configured tools are exposed as `mcp__<server>__<tool>`. Tool names are normalized for providers
 with strict function-name requirements.
+
+AnkaLoop lists configured MCP servers in the system prompt and provides a `search_mcp_tools` tool
+so the model can discover and activate their tools on demand. Activated tools become callable in
+the same turn and remain pinned for later turns. To expose or hide a server's tools permanently,
+set per-server wildcard tier overrides under `[context]`:
+
+```toml
+[context.tool_tiers]
+"mcp__context__*" = "always"   # or "hidden"
+```
 
 </details>
 
