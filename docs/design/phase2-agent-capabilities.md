@@ -90,9 +90,9 @@ registry.register(custom)
 
 ## 2. Message Queue System (`message_queue.py`)
 
-> **Deprecated:** Production request scheduling is now owned by `SessionRuntime`
-> through `ApplicationSessionService`. The APIs below remain only as a compatibility
-> reference and should not be used by new integrations.
+> **Removed:** Production request scheduling is owned by `SessionRuntime` through
+> `ApplicationSessionService`. The legacy `message_queue.py` compatibility module
+> was removed; the APIs below are kept only as historical design reference.
 
 ### Core Concepts
 

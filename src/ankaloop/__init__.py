@@ -27,9 +27,6 @@ __all__ = [
     "get_agent_config",
     # Message queue
     "MessagePriority",
-    "QueuedMessage",
-    "MessageQueueManager",
-    "get_message_queue_manager",
     # Runtime contracts
     "ErrorEnvelope",
     "TurnEvent",
@@ -166,7 +163,6 @@ from .hooks import (
     run_stop_hooks,
     run_user_prompt_hooks,
 )
-from .message_queue import MessageQueueManager, QueuedMessage, get_message_queue_manager
 from .models_db import (
     ModelInfo,
     ModelsDatabase,

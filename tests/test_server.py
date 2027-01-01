@@ -425,6 +425,32 @@ class TestSessionEndpoints:
         managed.agent._submit_turn.assert_awaited_once()
 
 
+class TestCORSMiddleware:
+    """Test CORS wildcard origin handling."""
+
+    def test_localhost_wildcard_port_allows_preflight(self, client):
+        response = client.options(
+            "/api/v1/health",
+            headers={
+                "Origin": "http://localhost:5173",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        assert response.status_code == 200
+        assert response.headers.get("access-control-allow-origin") == "http://localhost:5173"
+
+    def test_disallowed_origin_is_rejected(self, client):
+        response = client.options(
+            "/api/v1/health",
+            headers={
+                "Origin": "http://evil.example",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        assert response.status_code == 400
+        assert response.headers.get("access-control-allow-origin") is None
+
+
 class TestToolEndpoints:
     """Test tool management endpoints."""
 
@@ -443,6 +469,57 @@ class TestToolEndpoints:
         assert response.status_code == 200
         data = response.json()
         assert data["name"] == "read_file"
+
+    def test_list_and_get_tool_share_schema(self, client):
+        """List and detail endpoints expose identical tool parameters and metadata."""
+        listed = {tool["name"]: tool for tool in client.get("/api/v1/tools").json()["tools"]}
+        read_file = listed["read_file"]
+        assert read_file["parameters"]["properties"]["path"]["type"] == "string"
+
+        detail = client.get("/api/v1/tools/read_file").json()
+        assert detail == read_file
+
+    def test_categories_endpoint_is_reachable(self, client):
+        """The categories route is matched before the dynamic tool-name route."""
+        response = client.get("/api/v1/tools/categories")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["total"] > 0
+        assert "read_file" in data["categories"]["file"]
+
+    def test_mcp_tool_source_and_category(self, client, monkeypatch):
+        """MCP aliases report MCP source and stay in the MCP category."""
+        import ankaloop.tools as tools_module
+        from ankaloop.tools import create_default_tool_registry
+
+        registry = create_default_tool_registry(enable_task=False)
+        registry.register_spec(
+            {
+                "type": "function",
+                "function": {
+                    "name": "mcp__demo__read_echo",
+                    "description": "Read an echo from the demo server",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"value": {"type": "string"}},
+                        "required": ["value"],
+                    },
+                },
+            }
+        )
+        monkeypatch.setattr(tools_module, "get_tool_registry", lambda: registry)
+
+        listed = {tool["name"]: tool for tool in client.get("/api/v1/tools").json()["tools"]}
+        assert listed["mcp__demo__read_echo"]["source"] == "mcp"
+        assert listed["mcp__demo__read_echo"]["parameters"]["properties"]["value"]["type"] == "string"
+
+        detail = client.get("/api/v1/tools/mcp__demo__read_echo").json()
+        assert detail["source"] == "mcp"
+        assert detail["description"] == "Read an echo from the demo server"
+
+        categories = client.get("/api/v1/tools/categories").json()["categories"]
+        assert "mcp__demo__read_echo" in categories["mcp"]
+        assert "mcp__demo__read_echo" not in categories["file"]
 
     def test_get_nonexistent_tool(self, client):
         """Test getting a nonexistent tool returns 404."""
@@ -490,6 +567,34 @@ class TestSessionManager:
         session = await session_manager.create_session(cwd="/tmp")
         assert session.id.startswith("session-")
         assert session.cwd == "/tmp"
+        assert session_manager.session_count == 1
+
+    @pytest.mark.asyncio
+    async def test_expired_idle_session_is_purged(self, session_manager):
+        """Idle sessions older than session_timeout_minutes are removed on access."""
+        from datetime import datetime, timedelta
+
+        session = await session_manager.create_session(cwd="/tmp")
+        session_manager.config.session_timeout_minutes = 30
+        session.metrics.updated_at = datetime.now() - timedelta(minutes=31)
+
+        assert await session_manager.list_sessions() == []
+        assert session_manager.session_count == 0
+        with pytest.raises(SessionNotFoundError):
+            await session_manager.get_session(session.id)
+
+    @pytest.mark.asyncio
+    async def test_expired_session_frees_max_sessions_slot(self, session_manager):
+        """Purging expired sessions happens before enforcing max_sessions."""
+        from datetime import datetime, timedelta
+
+        session_manager.config.max_sessions = 1
+        first = await session_manager.create_session(cwd="/tmp")
+        session_manager.config.session_timeout_minutes = 30
+        first.metrics.updated_at = datetime.now() - timedelta(minutes=31)
+
+        second = await session_manager.create_session(cwd="/tmp")
+        assert second.id != first.id
         assert session_manager.session_count == 1
 
     @pytest.mark.asyncio
@@ -914,3 +1019,76 @@ class TestServeEnvVars:
         assert auth is not None
         assert auth.enabled is True
         assert auth.api_key == "flag-secret"
+
+    def test_serve_propagates_server_config_and_allows_cli_overrides(self, monkeypatch, tmp_path):
+        """[server] settings reach run_server; explicit CLI flags take precedence."""
+        import ankaloop.server
+        from ankaloop.cli import serve_command
+        from ankaloop.config import AnkaloopConfig
+        from ankaloop.config import AuthConfig as ConfigAuthConfig
+        from ankaloop.config import CORSConfig as ConfigCORSConfig
+        from ankaloop.config import ServerConfig as ConfigServerConfig
+
+        captured: dict = {}
+        monkeypatch.setattr("ankaloop.cli.load_config", lambda: cfg)
+        monkeypatch.setattr(ankaloop.server, "run_server", lambda **kwargs: captured.update(kwargs))
+
+        cfg = AnkaloopConfig(
+            servers={},
+            server=ConfigServerConfig(
+                host="127.0.0.2",
+                port=18099,
+                auth=ConfigAuthConfig(enabled=True, api_key="config-secret"),
+                cors=ConfigCORSConfig(
+                    enabled=False,
+                    allow_origins=["https://example.com"],
+                    allow_methods=["GET"],
+                    allow_headers=["X-Test"],
+                    allow_credentials=False,
+                ),
+                session_timeout_minutes=30,
+                max_sessions=3,
+                work_dir="/tmp/ankaloop-configured",
+                default_agent="coder",
+            ),
+        )
+
+        serve_command(
+            host=None,
+            port=None,
+            api_key=None,
+            work_dir=None,
+            reload=False,
+            telegram_enabled=False,
+        )
+
+        assert captured["host"] == "127.0.0.2"
+        assert captured["port"] == 18099
+        assert captured["work_dir"] == "/tmp/ankaloop-configured"
+        assert captured["auth"].enabled is True
+        assert captured["auth"].api_key == "config-secret"
+        assert captured["cors"].enabled is False
+        assert captured["cors"].allow_origins == ["https://example.com"]
+        assert captured["cors"].allow_methods == ["GET"]
+        assert captured["cors"].allow_headers == ["X-Test"]
+        assert captured["cors"].allow_credentials is False
+        assert captured["session_timeout_minutes"] == 30
+        assert captured["max_sessions"] == 3
+        assert captured["default_agent"] == "coder"
+
+        captured.clear()
+        cli_work_dir = tmp_path / "cli-work"
+        cli_work_dir.mkdir()
+        serve_command(
+            host="127.0.0.3",
+            port=18100,
+            api_key="flag-secret",
+            work_dir=cli_work_dir,
+            reload=False,
+            telegram_enabled=False,
+        )
+
+        assert captured["host"] == "127.0.0.3"
+        assert captured["port"] == 18100
+        assert captured["work_dir"] == str(cli_work_dir)
+        assert captured["auth"].api_key == "flag-secret"

@@ -4,8 +4,8 @@ import asyncio
 
 import pytest
 
-from ankaloop.message_queue import MessagePriority
 from ankaloop.runtime import (
+    MessagePriority,
     RuntimeClosedError,
     SessionRuntime,
     SessionRuntimeStatus,

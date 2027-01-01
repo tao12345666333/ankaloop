@@ -92,30 +92,6 @@ class Hunk:
     lines: list[HunkLine] = field(default_factory=list)
 
     @property
-    def context_before(self) -> list[str]:
-        """Get context lines before the first change."""
-        result = []
-        for line in self.lines:
-            if line.is_context:
-                result.append(line.text)
-            else:
-                break
-        return result
-
-    @property
-    def context_after(self) -> list[str]:
-        """Get context lines after the last change."""
-        result: list[str] = []
-        found_change = False
-        for line in self.lines:
-            if line.is_deletion or line.is_addition:
-                found_change = True
-                result = []  # Reset after each change
-            elif found_change and line.is_context:
-                result.append(line.text)
-        return result
-
-    @property
     def deletions(self) -> list[str]:
         """Get lines to be deleted."""
         return [line.text for line in self.lines if line.is_deletion]

@@ -7,9 +7,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import uuid
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,8 @@ from ..application_session import ApplicationSessionService
 from ..runtime import TurnEvent, TurnStatus
 from .config import ServerConfig, get_server_config
 from .models import Session, SessionStatus, TokenUsage
+
+logger = logging.getLogger(__name__)
 
 
 class SessionNotFoundError(Exception):
@@ -156,6 +159,38 @@ class SessionManager:
         """Get the number of active sessions."""
         return len(self._sessions)
 
+    async def _purge_expired_sessions(self) -> None:
+        """Remove idle sessions whose last update exceeded the configured timeout."""
+        if self.config.session_timeout_minutes <= 0:
+            return
+        async with self._lock:
+            await self._purge_expired_sessions_locked()
+
+    async def _purge_expired_sessions_locked(self) -> None:
+        """Delete expired idle sessions while holding the manager lock."""
+        timeout = self.config.session_timeout_minutes
+        if timeout <= 0:
+            return
+        cutoff = datetime.now() - timedelta(minutes=timeout)
+        expired = [
+            session_id
+            for session_id, session in self._sessions.items()
+            if session.updated_at < cutoff and not session.agent.is_busy()
+        ]
+        for session_id in expired:
+            try:
+                await self._delete_session_locked(session_id)
+            except Exception as exc:
+                logger.warning("Failed to purge expired session %s: %s", session_id, exc)
+
+    async def _delete_session_locked(self, session_id: str) -> None:
+        """Delete a session and its persisted state while holding the manager lock."""
+        session = self._sessions.pop(session_id)
+        await session.agent.close()
+        session.agent.delete_persisted_session()
+        self.session_service.forget(session.agent)
+        self._emit_event("session.deleted", {"session_id": session_id})
+
     async def create_session(
         self,
         cwd: str | None = None,
@@ -176,6 +211,8 @@ class SessionManager:
             MaxSessionsReachedError: If maximum sessions limit is reached.
         """
         async with self._lock:
+            await self._purge_expired_sessions_locked()
+
             # Generate session ID
             if session_id is None:
                 session_id = self._generate_session_id()
@@ -293,6 +330,7 @@ class SessionManager:
         Raises:
             SessionNotFoundError: If session is not found.
         """
+        await self._purge_expired_sessions()
         session = self._sessions.get(session_id)
         if session is None:
             raise SessionNotFoundError(session_id)
@@ -304,6 +342,7 @@ class SessionManager:
         Returns:
             List of Session models.
         """
+        await self._purge_expired_sessions()
         return [s.to_session() for s in self._sessions.values()]
 
     async def delete_session(self, session_id: str) -> None:
@@ -319,11 +358,7 @@ class SessionManager:
             if session_id not in self._sessions:
                 raise SessionNotFoundError(session_id)
 
-            session = self._sessions.pop(session_id)
-            await session.agent.close()
-            session.agent.delete_persisted_session()
-            self.session_service.forget(session.agent)
-            self._emit_event("session.deleted", {"session_id": session_id})
+            await self._delete_session_locked(session_id)
 
     async def submit_prompt(
         self,

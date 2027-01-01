@@ -28,9 +28,6 @@ AGENTS_FILE_NAMES = [
     "agents.md",
 ]
 
-# Override file names
-OVERRIDE_FILE_NAMES: list[str] = []
-
 
 def find_git_root(start_path: Path) -> Path | None:
     """Find the git repository root from a starting path.
@@ -64,21 +61,6 @@ def find_agents_file(directory: Path) -> Path | None:
         filepath = directory / filename
         if filepath.is_file():
             return filepath
-    return None
-
-
-def find_override_file(directory: Path) -> Path | None:
-    """Find an override file in the given directory.
-
-    Override files are no longer part of the supported discovery contract. This
-    helper remains for compatibility with older imports.
-
-    Args:
-        directory: Directory to search in
-
-    Returns:
-        Path to the override file or None if not found
-    """
     return None
 
 
@@ -305,14 +287,6 @@ Only load these files when they are directly relevant to avoid context crowding.
             List of paths to files that were loaded
         """
         return self._loaded_files
-
-    def get_external_references(self) -> list[str]:
-        """Get list of external file references found in rules.
-
-        Returns:
-            List of external file paths referenced with @
-        """
-        return self._external_references
 
     def get_rules_summary(self) -> dict[str, Any]:
         """Get summary information about loaded rules.

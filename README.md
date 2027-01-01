@@ -365,8 +365,7 @@ docker run -p 8080:8080 \
 
 </details>
 
-For protocol details, see the [client/server architecture](docs/architecture/client-server.md) and
-[API compatibility notes](docs/api/protocol-compatibility.md).
+For protocol details, see the [client/server architecture](docs/architecture/client-server.md).
 
 ## Telegram
 

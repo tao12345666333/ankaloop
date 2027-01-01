@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import secrets
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -15,7 +16,7 @@ from .._version import __version__
 from ..application_services import ApplicationServices
 from ..llm import ProviderError, ProviderErrorKind
 from ..tracing import attach_carrier, carrier_from_headers, configure_tracing_from_config, shutdown_tracing
-from .config import AuthConfig, ServerConfig, get_server_config, set_server_config
+from .config import AuthConfig, CORSConfig, ServerConfig, get_server_config, set_server_config
 from .events import router as events_router
 from .routes import agents_router, health_router, sessions_router, tools_router
 from .session_manager import SessionManager, set_session_manager
@@ -34,6 +35,18 @@ def _request_api_key(request: Request) -> str | None:
     if scheme.lower() == "bearer" and credential:
         return credential
     return request.headers.get("X-API-Key")
+
+
+def _cors_origin_rules(origins: list[str]) -> tuple[list[str], str | None]:
+    """Split CORS origins into exact matches and wildcard regex patterns."""
+    exact: list[str] = []
+    patterns: list[str] = []
+    for origin in origins:
+        if "*" in origin:
+            patterns.append("^" + re.escape(origin).replace(r"\*", ".*") + "$")
+        else:
+            exact.append(origin)
+    return exact, "|".join(patterns) if patterns else None
 
 
 @asynccontextmanager
@@ -118,9 +131,11 @@ def create_app(
 
     # Configure CORS
     if cfg.cors.enabled:
+        allow_origins, allow_origin_regex = _cors_origin_rules(cfg.cors.allow_origins)
         app.add_middleware(
             CORSMiddleware,
-            allow_origins=cfg.cors.allow_origins,
+            allow_origins=allow_origins,
+            allow_origin_regex=allow_origin_regex,
             allow_credentials=cfg.cors.allow_credentials,
             allow_methods=cfg.cors.allow_methods,
             allow_headers=cfg.cors.allow_headers,
@@ -222,6 +237,10 @@ def run_server(
     work_dir: str | None = None,
     reload: bool = False,
     auth: AuthConfig | None = None,
+    cors: CORSConfig | None = None,
+    session_timeout_minutes: int | None = None,
+    max_sessions: int | None = None,
+    default_agent: str | None = None,
 ) -> None:
     """Run the AnkaLoop server.
 
@@ -231,6 +250,10 @@ def run_server(
         work_dir: Working directory for sessions.
         reload: Enable auto-reload for development.
         auth: Authentication config from the application configuration.
+        cors: CORS config from the application configuration.
+        session_timeout_minutes: Idle session expiry in minutes.
+        max_sessions: Maximum number of live sessions.
+        default_agent: Agent used when a session does not specify one.
     """
     from pathlib import Path
 
@@ -241,8 +264,17 @@ def run_server(
         host=host,
         port=port,
         work_dir=Path(work_dir) if work_dir else None,
-        auth=auth or AuthConfig(),
     )
+    if auth is not None:
+        config.auth = auth
+    if cors is not None:
+        config.cors = cors
+    if session_timeout_minutes is not None:
+        config.session_timeout_minutes = session_timeout_minutes
+    if max_sessions is not None:
+        config.max_sessions = max_sessions
+    if default_agent is not None:
+        config.default_agent = default_agent
     config.validate_security()
     set_server_config(config)
 

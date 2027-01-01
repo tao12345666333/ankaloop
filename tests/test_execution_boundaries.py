@@ -43,14 +43,14 @@ def _spec(*, tools=None, exclude_tools=None, can_delegate=True):
     )
 
 
-def _executor(tmp_path, *, tools=None, exposed=None):
+def _executor(tmp_path, *, tools=None, exposed=None, chat=None):
     return ToolExecutor(
         context=ToolExecutionContext("session", tmp_path, "turn"),
         capability=ToolCapability.from_spec(tools, [], True),
         exposed_tools=exposed or {"read_file", "write_file", "apply_patch", "bash"},
         registry=create_default_tool_registry(enable_task=False),
         mcp_registry={},
-        config=AnkaloopConfig(servers={}, chat=None),
+        config=AnkaloopConfig(servers={}, chat=chat),
     )
 
 
@@ -119,6 +119,57 @@ async def test_read_write_patch_and_bash_share_runtime_workspace(tmp_path):
     assert bash.success
     assert str(tmp_path.resolve()) in bash.content
     assert (tmp_path / "file.txt").read_text(encoding="utf-8") == "new\n"
+
+
+@pytest.mark.asyncio
+async def test_read_file_applies_configured_default_max_lines(tmp_path):
+    lines = "\n".join(f"line-{number}" for number in range(1, 21)) + "\n"
+    (tmp_path / "lines.txt").write_text(lines, encoding="utf-8")
+    executor = _executor(tmp_path, exposed={"read_file"}, chat=ChatConfig(default_max_lines=5))
+
+    default_read = await executor.execute("read_file", {"path": "lines.txt"})
+    assert default_read.success
+    assert "line-5" in default_read.content
+    assert "line-6" not in default_read.content
+    assert "... (truncated)" in default_read.content
+
+    explicit_read = await executor.execute("read_file", {"path": "lines.txt", "max_lines": 10})
+    assert explicit_read.success
+    assert "line-10" in explicit_read.content
+    assert "line-11" not in explicit_read.content
+
+
+@pytest.mark.asyncio
+async def test_read_file_honors_configured_read_roots(tmp_path):
+    workspace = tmp_path / "workspace"
+    allowed = workspace / "allowed"
+    denied = workspace / "denied"
+    external = tmp_path / "external"
+    for directory in (allowed, denied, external):
+        directory.mkdir(parents=True)
+    (allowed / "ok.txt").write_text("allowed content\n", encoding="utf-8")
+    (denied / "no.txt").write_text("denied content\n", encoding="utf-8")
+    (external / "docs.txt").write_text("external docs\n", encoding="utf-8")
+    (tmp_path / "secret.txt").write_text("secret\n", encoding="utf-8")
+
+    executor = _executor(
+        workspace,
+        exposed={"read_file"},
+        chat=ChatConfig(read_roots=["allowed", str(external)]),
+    )
+
+    allowed_read = await executor.execute("read_file", {"path": "allowed/ok.txt"})
+    assert allowed_read.success
+    assert "allowed content" in allowed_read.content
+
+    external_read = await executor.execute("read_file", {"path": str(external / "docs.txt")})
+    assert external_read.success
+    assert "external docs" in external_read.content
+
+    with pytest.raises(WorkspaceBoundaryError):
+        await executor.execute("read_file", {"path": "denied/no.txt"})
+    with pytest.raises(WorkspaceBoundaryError):
+        await executor.execute("read_file", {"path": str(tmp_path / "secret.txt")})
 
 
 @pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep is not installed")
