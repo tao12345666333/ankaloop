@@ -210,6 +210,32 @@ class TestFailedToolResult:
         assert content.endswith("Error: Command exited with code 3")
 
 
+class TestToolCallLimit:
+    """Hitting a per-request tool limit ends the turn on a forced answer."""
+
+    def test_forcing_the_final_answer_emits_an_event(self):
+        agent = _make_agent(
+            [
+                LLMResponse(
+                    content="",
+                    tool_calls=[{"id": "c1", "name": "bash", "arguments": "{}"}],
+                    stop_reason="tool_calls",
+                ),
+                LLMResponse(content="done", stop_reason="stop"),
+            ]
+        )
+        agent._should_limit_tool_calls.return_value = True
+        agent._drain_steers.return_value = []
+
+        text, _delta = _run_loop(agent)
+
+        assert text == "done"
+        limited = [c for c in agent._emit_event.call_args_list if c.args[0] == "tool.call_limited"]
+        assert len(limited) == 1
+        assert limited[0].args[1]["tools"] == ["bash"]
+        assert limited[0].args[1]["step"] == 1
+
+
 class TestToolLoopCompactionAndOverflowRecovery:
     """Tests for append-only cache stability, mid-turn compaction, and overflow recovery."""
 

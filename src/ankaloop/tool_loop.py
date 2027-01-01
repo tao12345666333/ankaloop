@@ -595,6 +595,12 @@ class ToolLoop:
                         f"[bold]Agent {self._agent.name}[/bold] - Tools {limited_tools} limited, forcing response..."
                     )
                     self._agent.console.print(f"[yellow]Tools {limited_tools} limited, forcing response[/yellow]")
+                    # The turn ends on a forced answer; without an event the
+                    # harness's own limit looks like a normal completion.
+                    self._agent._emit_event(
+                        "tool.call_limited",
+                        {"tools": limited_tools, "step": self._agent.step_count},
+                    )
                     append_canonical(
                         assistant_history_message(
                             resp,
