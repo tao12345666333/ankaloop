@@ -10,15 +10,21 @@ import os
 import queue
 import signal
 import threading
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any
 
-from .config import AnkaloopConfig
-from .mcp_client import call_mcp_tool
-from .mcp_naming import is_mcp_tool_name
+from .config import AnkaloopConfig, Server
+from .mcp_client import call_mcp_tool, list_mcp_tools
+from .mcp_discovery import (
+    MCP_TOOL_SEARCH_TOOL_NAME,
+    build_mcp_tool_candidates,
+    rank_mcp_tools,
+    selected_mcp_servers,
+)
+from .mcp_naming import is_mcp_tool_name, tier_override_for
 from .task import TaskManager, TaskTool
 from .tools import ToolRegistry, ToolResult
 from .tracing import current_span, set_attributes
@@ -263,6 +269,7 @@ class ToolExecutor:
         mcp_registry: dict[str, tuple[str, str]],
         config: AnkaloopConfig,
         task_manager: TaskManager | None = None,
+        mcp_lister: Callable[[Server], Awaitable[list[dict[str, Any]]]] | None = None,
     ):
         self.context = context
         self.capability = capability
@@ -271,6 +278,7 @@ class ToolExecutor:
         self.mcp_registry = mcp_registry
         self.config = config
         self.task_manager = task_manager
+        self.mcp_lister = mcp_lister or list_mcp_tools
 
     async def execute(self, name: str, arguments: dict[str, Any]) -> ToolResult:
         """Validate permission and execute one tool asynchronously."""
@@ -279,6 +287,8 @@ class ToolExecutor:
 
         arguments = self.prepare_model_arguments(name, arguments)
         args = self._bind_arguments(name, arguments)
+        if name == MCP_TOOL_SEARCH_TOOL_NAME:
+            return await self._execute_search_mcp_tools(args)
         if is_mcp_tool_name(name):
             return await self._execute_mcp(name, args)
         if name == "task":
@@ -364,6 +374,119 @@ class ToolExecutor:
         elif name == "todo":
             args["_session_id"] = self.context.session_id
         return args
+
+    async def _execute_search_mcp_tools(self, arguments: dict[str, Any]) -> ToolResult:
+        query = arguments.get("query", "")
+        if query is None:
+            query = ""
+        server_arg = arguments.get("server")
+        limit = arguments.get("limit", 8)
+        if not isinstance(query, str):
+            return ToolResult(success=False, content="", error="query must be a string")
+        if server_arg is not None and not isinstance(server_arg, str):
+            return ToolResult(success=False, content="", error="server must be a string")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 20:
+            return ToolResult(success=False, content="", error="limit must be an integer between 1 and 20")
+
+        selected_servers = selected_mcp_servers(self.config)
+        if not selected_servers:
+            return ToolResult(success=False, content="", error="No MCP servers are configured or enabled.")
+
+        server_match: str | None = None
+        if server_arg and server_arg.strip():
+            requested = server_arg.strip()
+            server_match = next(
+                (name for name in selected_servers if name.lower() == requested.lower()),
+                None,
+            )
+            if server_match is None:
+                return ToolResult(
+                    success=False,
+                    content="",
+                    error=(
+                        f"Unknown or disabled MCP server '{server_arg}'. "
+                        f"Available servers: {', '.join(selected_servers)}"
+                    ),
+                )
+
+        results = await asyncio.gather(
+            *(self.mcp_lister(self.config.servers[name]) for name in selected_servers),
+            return_exceptions=True,
+        )
+        server_tools: dict[str, list[dict[str, Any]]] = {}
+        failures: list[str] = []
+        for name, result in zip(selected_servers, results, strict=True):
+            if isinstance(result, BaseException):
+                failures.append(f"{name} ({type(result).__name__}: {result})")
+                continue
+            server_tools[name] = result
+
+        tier_overrides = self.config.context.tool_tiers if self.config.context else {}
+
+        def allows(alias: str) -> bool:
+            if not self.capability.allows(alias):
+                return False
+            return tier_override_for(alias, tier_overrides) != "hidden"
+
+        candidates = build_mcp_tool_candidates(
+            server_tools,
+            allows=allows,
+            reserved_names=self.registry.list_tools(),
+        )
+        if not candidates:
+            detail = f" Failed servers: {'; '.join(failures)}" if failures else ""
+            return ToolResult(
+                success=False,
+                content="",
+                error=f"No MCP tools are available from the enabled servers.{detail}",
+            )
+
+        selected, total, matched_query = rank_mcp_tools(
+            candidates,
+            query=query,
+            server=server_match,
+            limit=limit,
+        )
+        lines: list[str] = []
+        if query.strip() and not matched_query:
+            lines.append(f"No exact keyword match for '{query.strip()}'; showing available MCP tools instead.")
+        if selected:
+            scope = f" from server '{server_match}'" if server_match else ""
+            if query.strip() and matched_query:
+                lines.append(f"Activated {len(selected)} MCP tool(s) for '{query.strip()}'{scope}:")
+            else:
+                lines.append(f"Activated {len(selected)} MCP tool(s){scope}:")
+            for candidate in selected:
+                summary = " ".join(candidate.description.split())
+                if len(summary) > 200:
+                    summary = summary[:197].rstrip() + "..."
+                detail = f": {summary}" if summary else ""
+                lines.append(f"- {candidate.alias}{detail}")
+            lines.append(
+                "These tools are now callable on your next step with their full parameter schemas. "
+                f"Call {MCP_TOOL_SEARCH_TOOL_NAME} again to activate more tools."
+            )
+            if total > len(selected):
+                lines.append(f"Showing {len(selected)} of {total} matching tools in scope")
+        else:
+            lines.append("No MCP tools are available for this request.")
+        if failures:
+            lines.append("MCP servers that failed to respond: " + "; ".join(failures))
+
+        activated = [
+            {
+                "name": candidate.alias,
+                "spec": candidate.spec,
+                "server": candidate.server,
+                "tool": candidate.tool_name,
+            }
+            for candidate in selected
+        ]
+        return ToolResult(
+            success=True,
+            content="\n".join(lines),
+            metadata={"activated_mcp_tools": activated, "mcp_failures": failures},
+        )
 
     async def _execute_mcp(self, name: str, arguments: dict[str, Any]) -> ToolResult:
         server_name, inner_name = self.mcp_registry.get(name, (None, None))

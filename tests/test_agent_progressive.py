@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from unittest.mock import AsyncMock
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -73,6 +75,203 @@ async def test_mcp_tools_are_exposed_under_provider_safe_names(monkeypatch):
         "mcp__tavily__tavily_extract": ("tavily", "tavily.extract"),
         "mcp__tavily__tavily_extract_2": ("tavily", "tavily extract"),
     }
+
+
+@pytest.mark.asyncio
+async def test_frozen_tool_set_adds_mcp_tools_when_user_mentions_server(monkeypatch):
+    cfg = AnkaloopConfig(
+        servers={"context": Server(url="https://mcp.example.com/mcp")},
+        chat=ChatConfig(model="unknown-model", mcp_tools_enabled=True),
+        context=ContextConfig(progressive_tools=True, freeze_prompt_prefix=True),
+    )
+    monkeypatch.setattr("ankaloop.agent.load_config", lambda: cfg)
+    monkeypatch.setattr(
+        "ankaloop.agent.list_mcp_tools",
+        AsyncMock(
+            return_value=[
+                {"name": "search", "description": "Search the web", "inputSchema": {"type": "object"}},
+                {"name": "scrape", "description": "Fetch a web page", "inputSchema": {"type": "object"}},
+            ]
+        ),
+    )
+
+    agent = Agent(session_id="mcp-server-mention-freeze-test", ephemeral=True)
+
+    # Turn 1 never mentions the server, so the frozen tool set starts with built-ins only.
+    tools, registry = await agent._build_tools_and_registry(
+        user_input="hello",
+        conversation_history=[{"role": "user", "content": "hello"}],
+        cfg=cfg,
+    )
+    names = {tool["function"]["name"] for tool in tools}
+    assert not any(is_mcp_tool_name(name) for name in names)
+    assert registry == {}
+
+    # Turn 2 names the server naturally; its tools join the frozen set and stay dispatchable.
+    tools, registry = await agent._build_tools_and_registry(
+        user_input="用 context 搜索看看 grok5 的消息",
+        conversation_history=[{"role": "user", "content": "用 context 搜索看看 grok5 的消息"}],
+        cfg=cfg,
+    )
+    names = {tool["function"]["name"] for tool in tools}
+    assert {"mcp__context__search", "mcp__context__scrape"}.issubset(names)
+    assert registry == {
+        "mcp__context__search": ("context", "search"),
+        "mcp__context__scrape": ("context", "scrape"),
+    }
+
+
+@pytest.mark.asyncio
+async def test_mcp_server_directory_is_stable_in_frozen_system_prompt(monkeypatch, tmp_path):
+    cfg = AnkaloopConfig(
+        servers={"context": Server(url="https://mcp.example.com/mcp", description="Web research and scraping")},
+        chat=ChatConfig(model="gpt-5.5", mcp_tools_enabled=True),
+        context=ContextConfig(progressive_tools=True, freeze_prompt_prefix=True),
+    )
+    monkeypatch.setattr("ankaloop.agent.CONFIG_DIR", tmp_path / ".config" / "ankaloop")
+    monkeypatch.setattr("ankaloop.agent.load_config", lambda: cfg)
+
+    agent = Agent(session_id="mcp-directory-test", ephemeral=True)
+    first, _ = agent.context_builder.get_turn_system_prompt(
+        tmp_path,
+        user_input="look up grok5 news",
+        conversation_tokens=100,
+        cfg=cfg,
+    )
+    second, _ = agent.context_builder.get_turn_system_prompt(
+        tmp_path,
+        user_input="something unrelated",
+        conversation_tokens=2_000,
+        cfg=cfg,
+    )
+    assert first == second
+    assert "<mcp_servers>" in first
+    assert "- context: Web research and scraping" in first
+    assert "search_mcp_tools" in first
+
+    disabled_cfg = AnkaloopConfig(
+        servers={"context": Server(url="https://mcp.example.com/mcp")},
+        chat=ChatConfig(model="gpt-5.5", mcp_tools_enabled=False),
+        context=ContextConfig(progressive_tools=True, freeze_prompt_prefix=True),
+    )
+    monkeypatch.setattr("ankaloop.agent.load_config", lambda: disabled_cfg)
+    disabled_agent = Agent(session_id="mcp-directory-disabled-test", ephemeral=True)
+    disabled_prompt, _ = disabled_agent.context_builder.get_turn_system_prompt(
+        tmp_path,
+        user_input="hello",
+        conversation_tokens=10,
+        cfg=disabled_cfg,
+    )
+    assert "<mcp_servers>" not in disabled_prompt
+    disabled_tools, _ = await disabled_agent._build_tools_and_registry(user_input="hello", cfg=disabled_cfg)
+    assert "search_mcp_tools" not in {tool["function"]["name"] for tool in disabled_tools}
+
+
+@pytest.mark.asyncio
+async def test_search_mcp_tools_activates_discovered_tools_within_turn(monkeypatch, tmp_path):
+    cfg = AnkaloopConfig(
+        servers={"context": Server(url="https://mcp.example.com/mcp")},
+        chat=ChatConfig(model="unknown-model", mcp_tools_enabled=True),
+        context=ContextConfig(progressive_tools=True, freeze_prompt_prefix=True),
+    )
+    monkeypatch.setattr("ankaloop.agent.CONFIG_DIR", tmp_path / ".config" / "ankaloop")
+    monkeypatch.setattr("ankaloop.agent.load_config", lambda: cfg)
+    monkeypatch.setattr(
+        "ankaloop.agent.list_mcp_tools",
+        AsyncMock(
+            return_value=[
+                {
+                    "name": "search",
+                    "description": "Search the web",
+                    "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}},
+                },
+                {
+                    "name": "scrape",
+                    "description": "Fetch and extract a web page",
+                    "inputSchema": {"type": "object"},
+                },
+            ]
+        ),
+    )
+    call_mcp = AsyncMock(return_value={"content": [{"type": "text", "text": "page content"}]})
+    monkeypatch.setattr("ankaloop.tool_execution.call_mcp_tool", call_mcp)
+
+    agent = Agent(session_id="mcp-search-activation-test", ephemeral=True)
+    tools, registry = await agent._build_tools_and_registry(
+        user_input="look up grok5 news",
+        conversation_history=[{"role": "user", "content": "look up grok5 news"}],
+        cfg=cfg,
+    )
+    names = {tool["function"]["name"] for tool in tools}
+    assert "search_mcp_tools" in names
+    assert not any(is_mcp_tool_name(name) for name in names)
+    assert registry == {}
+
+    seen_tools: list[list[str]] = []
+
+    class FakeLLM:
+        model = "unknown-model"
+
+        def chat(self, messages, **kwargs):
+            tool_specs = kwargs.get("tools") or []
+            seen_tools.append([tool["function"]["name"] for tool in tool_specs])
+            call_number = len(seen_tools)
+            if call_number == 1:
+                assert "mcp__context__scrape" not in seen_tools[-1]
+                return SimpleNamespace(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "call-search",
+                            "name": "search_mcp_tools",
+                            "arguments": json.dumps({"query": "scrape page"}),
+                        }
+                    ],
+                    stop_reason="tool_calls",
+                    usage=None,
+                )
+            if call_number == 2:
+                assert "mcp__context__scrape" in seen_tools[-1]
+                return SimpleNamespace(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "call-scrape",
+                            "name": "mcp__context__scrape",
+                            "arguments": json.dumps({}),
+                        }
+                    ],
+                    stop_reason="tool_calls",
+                    usage=None,
+                )
+            return SimpleNamespace(content="done", tool_calls=None, stop_reason="stop", usage=None)
+
+    result = await agent._enhanced_chat_with_tools(
+        llm_client=FakeLLM(),
+        messages=[{"role": "system", "content": "sys"}, {"role": "user", "content": "look up grok5 news"}],
+        tools=tools,
+        tool_registry=registry,
+        stream=False,
+        status=MagicMock(),
+        work_dir=tmp_path,
+        cfg=cfg,
+    )
+
+    assert result == "done"
+    assert len(seen_tools) == 3
+    assert "mcp__context__scrape" in seen_tools[1]
+    assert "mcp__context__search" not in seen_tools[1]
+    call_mcp.assert_awaited_once_with(cfg.servers["context"], "scrape", {})
+    assert "mcp__context__scrape" in agent._pinned_tool_names
+
+    next_tools, next_registry = await agent._build_tools_and_registry(
+        user_input="unrelated",
+        conversation_history=[{"role": "user", "content": "unrelated"}],
+        cfg=cfg,
+    )
+    next_names = {tool["function"]["name"] for tool in next_tools}
+    assert "mcp__context__scrape" in next_names
+    assert next_registry["mcp__context__scrape"] == ("context", "scrape")
 
 
 @pytest.mark.asyncio

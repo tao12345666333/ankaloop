@@ -8,7 +8,13 @@ from typing import TYPE_CHECKING, Any
 
 from .compaction import estimate_request_tokens, estimate_tokens
 from .config import AnkaloopConfig, ContextConfig
-from .mcp_naming import mcp_tool_name, unique_function_name
+from .mcp_discovery import (
+    MCP_TOOL_SEARCH_TOOL_NAME,
+    build_mcp_tool_candidates,
+    mcp_server_directory,
+    selected_mcp_servers,
+)
+from .mcp_naming import tier_override_for
 from .memory_review import MEMORY_GUIDANCE
 from .progressive.context_budget import estimate_text_tokens
 from .progressive.usage_tracker import ToolUsageTracker
@@ -146,9 +152,23 @@ class ContextBuilder:
         # prompt prefix stable across a long Telegram session.
         persona_context, memory_context = self._agent._get_memory_prompt_context(work_dir)
 
+        capability = ToolCapability.from_spec(
+            self._agent.agent_spec.tools,
+            self._agent.agent_spec.exclude_tools,
+            self._agent.agent_spec.can_delegate,
+        )
+        search_tool_visible = (
+            capability.allows(MCP_TOOL_SEARCH_TOOL_NAME)
+            and tier_override_for(MCP_TOOL_SEARCH_TOOL_NAME, context_cfg.tool_tiers) != "hidden"
+        )
+        mcp_directory = mcp_server_directory(cfg) if search_tool_visible else ""
+
         # Respect per-component budgets for every system-prompt section.
+        base_with_guidance = base_prompt + "\n\n" + MEMORY_GUIDANCE
+        if mcp_directory:
+            base_with_guidance += "\n\n" + mcp_directory
         base_prompt = self._agent._trim_to_token_budget(
-            base_prompt + "\n\n" + MEMORY_GUIDANCE,
+            base_with_guidance,
             budget.base_prompt,
         )
         if project_rules:
@@ -343,25 +363,18 @@ class ContextBuilder:
             self._agent.agent_spec.can_delegate,
         )
 
+        cfg = cfg or self._agent._resolve_turn_config()
+        selected = selected_mcp_servers(cfg)
+
         tool_registry = self._agent.services.tool_registry
         for tool_name in tool_registry.list_tools():
+            if tool_name == MCP_TOOL_SEARCH_TOOL_NAME and not selected:
+                continue
             if not capability.allows(tool_name):
                 continue
             tool_spec = tool_registry.get_tool_spec(tool_name)
             if tool_spec:
                 tools.append(tool_spec)
-
-        # Load MCP tools
-        cfg = cfg or self._agent._resolve_turn_config()
-        chat_cfg = cfg.chat
-
-        # Decide which servers to include
-        if chat_cfg and chat_cfg.mcp_tools_enabled is False:
-            selected = []
-        elif chat_cfg and chat_cfg.mcp_servers:
-            selected = [s for s in chat_cfg.mcp_servers if s in cfg.servers]
-        else:
-            selected = list(cfg.servers.keys())
 
         # Load MCP tools asynchronously (single call per server). Server and
         # tool names are untrusted, and providers disagree on legal function
@@ -369,31 +382,21 @@ class ContextBuilder:
         # exposed under a sanitized alias that the registry maps back to its
         # (server, tool) pair.
         exposed_names = {tool_name for tool in tools if (tool_name := tool.get("function", {}).get("name"))}
+        server_tools: dict[str, list[dict[str, Any]]] = {}
         for name in selected:
             try:
                 server = cfg.servers[name]
-                info_list = await self._agent._list_mcp_tools(server)
-                for info in info_list:
-                    tname = info.get("name") or "tool"
-                    oname = unique_function_name(mcp_tool_name(name, tname), exposed_names)
-                    if not capability.allows(oname):
-                        continue
-                    exposed_names.add(oname)
-                    params = info.get("inputSchema") or {"type": "object"}
-                    tools.append(
-                        {
-                            "type": "function",
-                            "function": {
-                                "name": oname,
-                                "description": info.get("description", ""),
-                                "parameters": params,
-                            },
-                        }
-                    )
-                    # Also add to registry
-                    registry[oname] = (name, tname)
+                server_tools[name] = await self._agent._list_mcp_tools(server)
             except (OSError, ValueError, KeyError) as e:
                 self._agent.console.print(f"[yellow]MCP tool discovery failed for server {name}:[/yellow] {e}")
+
+        for candidate in build_mcp_tool_candidates(
+            server_tools,
+            allows=capability.allows,
+            reserved_names=exposed_names,
+        ):
+            tools.append(candidate.spec)
+            registry[candidate.alias] = (candidate.server, candidate.tool_name)
 
         context_cfg = cfg.context or ContextConfig()
         if not context_cfg.progressive_tools:
@@ -408,7 +411,7 @@ class ContextBuilder:
             base_url=cfg.chat.base_url if cfg.chat else None,
         )
         usage_snapshot = ToolUsageTracker.from_history(self._agent.tool_calls_history)
-        pinned_tools = self._agent._pinned_tool_names if context_cfg.freeze_prompt_prefix else None
+        pinned_tools = self._agent._pinned_tool_names or None
 
         selection = self._agent._progressive_tool_view.select_tools(
             tools=tools,

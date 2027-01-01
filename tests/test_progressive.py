@@ -190,6 +190,105 @@ def test_progressive_tool_view_selects_tools_for_chinese_input():
     assert "task" in remember.excluded_tools
 
 
+def test_progressive_tool_view_selects_mcp_tools_when_user_mentions_server():
+    scorer = RelevanceScorer()
+    view = ProgressiveToolView(scorer)
+    tools = [
+        _tool_spec("read_file", "Read files from workspace"),
+        _tool_spec(
+            "mcp__context__search",
+            "Search the web with Context.dev and return ranked results.",
+        ),
+        _tool_spec(
+            "mcp__context__scrape",
+            "Fetch and extract the main content of a web page.",
+        ),
+    ]
+
+    for user_input in (
+        "用 context 搜索看看 grok5 的消息",
+        "use context search to look up grok5 news",
+        "call context_mcp for this",
+    ):
+        result = view.select_tools(
+            tools=tools,
+            user_input=user_input,
+            conversation=[],
+            usage=ToolUsageSnapshot(),
+            budget_tokens=10000,
+            relevance_threshold=ContextConfig().tool_relevance_threshold,
+            tier_overrides={},
+        )
+        names = {t["function"]["name"] for t in result.selected_tools}
+        assert {"mcp__context__search", "mcp__context__scrape"}.issubset(names), user_input
+
+    alias_result = view.select_tools(
+        tools=tools,
+        user_input="用 mcp__context__search 搜 grok5",
+        conversation=[],
+        usage=ToolUsageSnapshot(),
+        budget_tokens=10000,
+        relevance_threshold=ContextConfig().tool_relevance_threshold,
+        tier_overrides={},
+    )
+    alias_names = {t["function"]["name"] for t in alias_result.selected_tools}
+    assert "mcp__context__search" in alias_names
+    assert "mcp__context__scrape" not in alias_names
+
+
+def test_progressive_tool_view_requires_whole_mcp_server_name():
+    scorer = RelevanceScorer()
+    view = ProgressiveToolView(scorer)
+    tools = [
+        _tool_spec("read_file", "Read files from workspace"),
+        _tool_spec("mcp__context__search", "Search the web for current facts."),
+        _tool_spec("mcp__context__scrape", "Fetch and extract a web page."),
+    ]
+
+    result = view.select_tools(
+        tools=tools,
+        user_input="tell me about contextual search behavior",
+        conversation=[],
+        usage=ToolUsageSnapshot(),
+        budget_tokens=10000,
+        relevance_threshold=ContextConfig().tool_relevance_threshold,
+        tier_overrides={},
+    )
+
+    names = {t["function"]["name"] for t in result.selected_tools}
+    assert not any(name.startswith("mcp__context__") for name in names)
+
+
+def test_progressive_tool_view_supports_per_server_mcp_tier_and_search_tool():
+    scorer = RelevanceScorer()
+    view = ProgressiveToolView(scorer)
+    tools = [
+        _tool_spec("search_mcp_tools", "Discover and activate MCP tools."),
+        _tool_spec("mcp__context__search", "Search the web for current facts."),
+        _tool_spec("mcp__other__lookup", "Look up records in another system."),
+    ]
+
+    result = view.select_tools(
+        tools=tools,
+        user_input="hello",
+        conversation=[],
+        usage=ToolUsageSnapshot(),
+        budget_tokens=10000,
+        relevance_threshold=0.99,
+        tier_overrides={
+            "search_mcp_tools": "hidden",
+            "mcp__context__*": "always",
+            "mcp__other__*": "hidden",
+        },
+    )
+
+    names = {t["function"]["name"] for t in result.selected_tools}
+    assert "mcp__context__search" in names
+    assert "search_mcp_tools" not in names
+    assert "mcp__other__lookup" not in names
+    assert "mcp__other__lookup" in result.excluded_tools
+
+
 def test_progressive_skill_view_falls_back_when_budget_is_small():
     scorer = RelevanceScorer()
     view = ProgressiveSkillView(scorer)

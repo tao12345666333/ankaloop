@@ -16,6 +16,8 @@ from typing import Any, Protocol, cast, runtime_checkable
 import httpx
 from rich.console import Console
 
+from .mcp_discovery import get_search_mcp_tools_schema
+
 
 @dataclass
 class ToolResult:
@@ -2081,6 +2083,7 @@ def create_default_tool_registry(
     registry.register(TodoTool())
     registry.register(MemoryTool())
     registry.register(SessionSearchTool())
+    registry.register_spec(get_search_mcp_tools_schema())
 
     if enable_write:
         registry.register(WriteFileTool())

@@ -40,6 +40,8 @@ class Server:
     # http(sse) transport fields
     url: str | None = None
     headers: dict[str, str] = field(default_factory=dict)
+    # Optional one-line summary shown in the model-facing MCP server directory.
+    description: str = ""
 
 
 @dataclass
@@ -441,7 +443,15 @@ def _decode_server(name: str, raw: Mapping[str, object]) -> Server:
     url_s = str(url) if url is not None else None
     raw_headers = raw.get("headers")
     headers = {str(k): str(v) for k, v in raw_headers.items()} if isinstance(raw_headers, dict) else {}
-    return Server(command=command_s, args=args, env=env, url=url_s, headers=headers)
+    description = raw.get("description")
+    return Server(
+        command=command_s,
+        args=args,
+        env=env,
+        url=url_s,
+        headers=headers,
+        description=str(description).strip() if description is not None else "",
+    )
 
 
 def _decode_model_config(raw: Mapping[str, object] | None) -> ModelConfig | None:
@@ -880,6 +890,8 @@ def _encode_server(s: Server) -> dict:
         out["url"] = s.url
     if s.headers:
         out["headers"] = dict(s.headers)
+    if s.description:
+        out["description"] = s.description
     return out
 
 

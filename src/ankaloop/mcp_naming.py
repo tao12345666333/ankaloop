@@ -17,6 +17,9 @@ from collections.abc import Container
 MCP_TOOL_PREFIX = "mcp__"
 MCP_NAME_SEPARATOR = "__"
 
+# Built-in tool that lets the model discover and activate MCP tools.
+MCP_TOOL_SEARCH_TOOL_NAME = "search_mcp_tools"
+
 # ``tool_tiers`` wildcard keys that apply to every MCP tool. The dotted key is
 # the pre-``mcp__`` spelling and stays supported for existing configurations.
 MCP_TOOL_TIER_KEY = "mcp__*"
@@ -66,6 +69,28 @@ def mcp_tool_name(server_name: str, tool_name: str) -> str:
 def is_mcp_tool_name(name: str) -> bool:
     """Return whether a model-facing tool name belongs to an MCP server."""
     return name.startswith(MCP_TOOL_PREFIX)
+
+
+def mcp_server_tier_key(tool_name: str) -> str:
+    """Return the per-server wildcard tier key matching an MCP tool alias."""
+    if not is_mcp_tool_name(tool_name):
+        return ""
+    remainder = tool_name[len(MCP_TOOL_PREFIX) :]
+    server, separator, _ = remainder.partition(MCP_NAME_SEPARATOR)
+    if not server or not separator:
+        return ""
+    return f"{MCP_TOOL_PREFIX}{server}{MCP_NAME_SEPARATOR}*"
+
+
+def tier_override_for(tool_name: str, overrides: dict[str, str]) -> str:
+    """Resolve the configured tier override, including MCP wildcard keys."""
+    raw = overrides.get(tool_name)
+    if not raw and is_mcp_tool_name(tool_name):
+        server_key = mcp_server_tier_key(tool_name)
+        if server_key:
+            raw = overrides.get(server_key)
+        raw = raw or overrides.get(MCP_TOOL_TIER_KEY) or overrides.get(LEGACY_MCP_TOOL_TIER_KEY)
+    return raw or ""
 
 
 def unique_function_name(name: str, taken: Container[str]) -> str:
