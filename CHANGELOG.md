@@ -29,6 +29,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A forced final answer reports the tool limit** ([#144](https://github.com/tao12345666333/ankaloop/pull/144)):
+  when a per-request tool limit (`bash` per request, `read_file` per conversation/session, MCP per
+  tool) was hit, the loop replaced the remaining tool calls and forced a final answer without
+  emitting any event, so the turn looked like a normal completion. It now emits `tool.call_limited`
+  with the limited tool names and the step.
 - **`bash` keeps background jobs and both ends of long output**
   ([#142](https://github.com/tao12345666333/ankaloop/pull/142)): command output now goes to a log
   file instead of a pipe, so a call no longer blocks until its timeout when a background job holds

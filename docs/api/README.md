@@ -610,6 +610,7 @@ All errors follow this format:
 | `tool.call_start` | Tool execution started |
 | `tool.call_complete` | Tool execution completed |
 | `tool.call_error` | Tool execution failed |
+| `tool.call_limited` | A per-request tool limit was hit; the loop forces a final answer |
 | `agent.thinking` | Agent thinking/planning; also carries model reasoning traces |
 | `agent.idle` | Agent returned to idle |
 | `prompt.received` | Prompt received (for multi-client sync) |
