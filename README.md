@@ -100,7 +100,7 @@ anka telegram setup
 | **Interfaces** | Rich terminal UI, FastAPI HTTP/WebSocket server, ACP for other clients (T3 Code, Paseo, Lody, Zed, etc.), and Telegram bot |
 | **Research** | Built-in web search/fetch plus MCP integration over stdio and HTTP/SSE |
 | **Extensions** | Skills, slash commands, hooks, custom YAML agent specs, and an event bus |
-| **Automation** | Cron-compatible jobs for systemd, Kubernetes, and external schedulers |
+| **Automation** | Cron-scheduled skills and Telegram prompts, plus one-shot runs for external schedulers |
 | **Observability** | OpenTelemetry traces (GenAI semantic conventions) for turns, model calls, tools, hooks, and subagents |
 
 ## How it fits together
@@ -212,7 +212,11 @@ prompt_cache = "auto"
 tool_loop_limit = 300
 bash_tool_limit = 100
 default_max_lines = 400
+# Restrict read_file to these roots; relative paths resolve from the working directory.
+# read_roots = [".", "/path/to/docs"]
 mcp_tools_enabled = true
+# Optional subset of configured MCP servers to expose (default: all).
+# mcp_servers = ["local"]
 write_tool_enabled = true
 edit_tool_enabled = true
 sync_tool_settle_timeout_seconds = 2.0
@@ -359,16 +363,16 @@ behind TLS or a trusted reverse proxy.
 <summary><strong>Docker</strong></summary>
 
 ```bash
-docker build -t ankaloop .
+docker build -f deploy/docker/Dockerfile -t ankaloop .
 
 # Safe loopback-only default
-docker run -it ankaloop serve
+docker run -it ankaloop
 
 # Expose with authentication
 docker run -p 8080:8080 \
   -e ANKA_HOST=0.0.0.0 \
   -e ANKA_API_KEY=replace-with-a-secret \
-  ankaloop serve
+  ankaloop
 ```
 
 </details>
@@ -444,7 +448,8 @@ Tests marked `llm` make live provider calls and require credentials. See
 
 ## Deployment
 
-- Run the FastAPI server directly or package it with the included Dockerfile.
+- Run the FastAPI server directly or package it with the included
+  [Dockerfile](deploy/docker/Dockerfile).
 - Use the provided examples for [Docker](deploy/docker/), [Kubernetes](deploy/k8s/),
   [VM deployments](deploy/vm/), and [GMI Cloud](deploy/gmi/).
 - [Deploy AnkaLoop on GMI Cloud](https://console.gmicloud.ai/user-console/ie/agentbox/browse-agents/ankaloop)
