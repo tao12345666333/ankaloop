@@ -32,7 +32,7 @@ from .compaction import (
 )
 from .config import AnkaloopConfig, ChatConfig, ContextConfig, ModelConfig, load_config
 from .constants import CONFIG_DIR
-from .context_builder import ContextBuilder
+from .context_builder import ContextBuilder, _repair_tool_call_pairing
 from .hooks import run_post_tool_use_hooks, run_pre_tool_use_hooks, run_user_prompt_hooks
 from .llm import ContextOverflowError, ProviderError, ProviderErrorKind, classify_provider_error
 from .mcp_client import list_mcp_tools
@@ -98,62 +98,6 @@ class MaxStepsReached(Exception):
     """Raised when agent reaches maximum execution steps."""
 
     pass
-
-
-def _repair_tool_call_pairing(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Ensure assistant tool_calls and tool results stay strictly paired.
-
-    Gemini-family backends reject requests where a function-call turn is not
-    followed by exactly one function-response part per call. History that
-    passes through trimming or compaction can lose responses, so missing ones
-    are synthesized and orphaned tool results are dropped.
-    """
-    repaired: list[dict[str, Any]] = []
-    pending_ids: list[str] = []
-    pending_names: dict[str, str] = {}
-
-    def flush_pending() -> None:
-        for call_id in pending_ids:
-            tool_result: dict[str, Any] = {
-                "role": "tool",
-                "tool_call_id": call_id,
-                "content": "[Tool result unavailable: synthesized to keep tool-call history paired]",
-            }
-            # Strict providers reject an empty function name, so only carry the
-            # name when the paired call actually reported one. Provider
-            # extra_content (e.g. Gemini thought signatures) stays on the call.
-            paired_name = pending_names.get(call_id)
-            if paired_name:
-                tool_result["name"] = paired_name
-            repaired.append(tool_result)
-        pending_ids.clear()
-        pending_names.clear()
-
-    for message in messages:
-        role = message.get("role")
-        if role == "assistant" and message.get("tool_calls"):
-            flush_pending()
-            repaired.append(message)
-            for call in message["tool_calls"]:
-                if not isinstance(call, dict):
-                    continue
-                call_id = call.get("id")
-                if isinstance(call_id, str) and call_id:
-                    pending_ids.append(call_id)
-                    function = call.get("function")
-                    if isinstance(function, dict) and isinstance(function.get("name"), str):
-                        pending_names[call_id] = function["name"]
-        elif role == "tool":
-            call_id = message.get("tool_call_id")
-            if call_id in pending_ids:
-                pending_ids.remove(call_id)
-                repaired.append(message)
-            # Orphaned tool results are dropped.
-        else:
-            flush_pending()
-            repaired.append(message)
-    flush_pending()
-    return repaired
 
 
 def _is_tool_call_pairing_error(error: Exception) -> bool:

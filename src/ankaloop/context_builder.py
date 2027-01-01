@@ -25,22 +25,31 @@ if TYPE_CHECKING:
 
 
 def _repair_tool_call_pairing(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Repair assistant tool calls and tool responses after context trimming."""
+    """Ensure assistant tool_calls and tool results stay strictly paired.
+
+    Gemini-family backends reject requests where a function-call turn is not
+    followed by exactly one function-response part per call. History that
+    passes through trimming or compaction can lose responses, so missing ones
+    are synthesized and orphaned tool results are dropped.
+    """
     repaired: list[dict[str, Any]] = []
     pending_ids: list[str] = []
     pending_names: dict[str, str] = {}
 
     def flush_pending() -> None:
         for call_id in pending_ids:
-            result: dict[str, Any] = {
+            tool_result: dict[str, Any] = {
                 "role": "tool",
                 "tool_call_id": call_id,
                 "content": "[Tool result unavailable: synthesized to keep tool-call history paired]",
             }
+            # Strict providers reject an empty function name, so only carry the
+            # name when the paired call actually reported one. Provider
+            # extra_content (e.g. Gemini thought signatures) stays on the call.
             paired_name = pending_names.get(call_id)
             if paired_name:
-                result["name"] = paired_name
-            repaired.append(result)
+                tool_result["name"] = paired_name
+            repaired.append(tool_result)
         pending_ids.clear()
         pending_names.clear()
 
@@ -53,9 +62,9 @@ def _repair_tool_call_pairing(messages: list[dict[str, Any]]) -> list[dict[str, 
                 if not isinstance(call, dict):
                     continue
                 call_id = call.get("id")
-                function = call.get("function")
                 if isinstance(call_id, str) and call_id:
                     pending_ids.append(call_id)
+                    function = call.get("function")
                     if isinstance(function, dict) and isinstance(function.get("name"), str):
                         pending_names[call_id] = function["name"]
         elif role == "tool":
@@ -63,6 +72,7 @@ def _repair_tool_call_pairing(messages: list[dict[str, Any]]) -> list[dict[str, 
             if call_id in pending_ids:
                 pending_ids.remove(call_id)
                 repaired.append(message)
+            # Orphaned tool results are dropped.
         else:
             flush_pending()
             repaired.append(message)

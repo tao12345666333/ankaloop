@@ -11,7 +11,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol, cast, runtime_checkable
+from typing import Any, cast
 
 import httpx
 from rich.console import Console
@@ -45,29 +45,6 @@ class ToolValidationError(ToolError):
     """Raised when tool parameters are invalid."""
 
     pass
-
-
-@runtime_checkable
-class Tool(Protocol):
-    """Protocol for tool implementations."""
-
-    @property
-    def name(self) -> str:
-        """Tool name."""
-        ...
-
-    @property
-    def description(self) -> str:
-        """Tool description."""
-        ...
-
-    def execute(self, **kwargs: Any) -> ToolResult:
-        """Execute the tool with given parameters."""
-        ...
-
-    def get_spec(self) -> dict[str, Any]:
-        """Get tool specification for LLM."""
-        ...
 
 
 class BaseTool(ABC):

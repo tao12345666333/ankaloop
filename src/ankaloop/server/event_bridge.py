@@ -11,7 +11,6 @@ WebSocket/SSE event system for real-time client notifications.
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import Any
 
 from .events import get_event_emitter
@@ -27,7 +26,6 @@ class EventBridge:
     """
 
     def __init__(self):
-        self._listeners: dict[str, list[Callable]] = {}
         self._running = False
 
     async def emit_tool_call_start(

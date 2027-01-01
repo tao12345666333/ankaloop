@@ -476,64 +476,26 @@ class EventType(str, Enum):
 **Status**: ✅ Completed on 2026-01-08
 
 **Implemented**:
-1. ✅ Created `src/ankaloop/protocol/` module for protocol unification
-   ```
-   src/ankaloop/protocol/
-   ├── __init__.py        # Module exports
-   ├── adapter.py         # ProtocolAdapter class
-   ├── converters.py      # Event conversion functions
-   └── error_codes.py     # Unified error codes
-   ```
-
-2. ✅ Unified error codes across protocols
-   - `ErrorCode` enum with HTTP status mapping
-   - `ProtocolError` base exception class
-   - Convenience classes: `SessionNotFoundError`, `SessionBusyError`, `ToolNotFoundError`, `ValidationError`
-
-3. ✅ Event converters between protocols
-   - `server_event_to_ws_message()` - ServerEvent → WebSocket
-   - `ws_message_to_server_event()` - WebSocket → ServerEvent
-
-4. ✅ ProtocolAdapter class with unified interface
-   ```python
-   from ankaloop.protocol import get_protocol_adapter
-
-   adapter = get_protocol_adapter()
-
-   # Create an event and convert it to WebSocket/SSE
-   server_event = adapter.create_message_event(session_id, content)
-   ws_message = adapter.to_ws_message(server_event)
-   sse_data = adapter.to_sse_data(server_event)
-
-   # Create events
-   event = adapter.create_message_event(session_id, content, done=False)
-   event = adapter.create_tool_start_event(session_id, tool_name, args)
-   ```
-
-5. ✅ TypeScript type generation
+1. ✅ Unified event model in `ankaloop.server.models` shared by HTTP, WebSocket, and SSE transports
+2. ✅ Event bridges and streaming adapters in `ankaloop.server.event_bridge`, `ankaloop.server.websocket`, and
+   `ankaloop.server.turn_stream`
+3. ✅ TypeScript type generation
    - Created `scripts/generate_types.py`
    - Supports both npx-based and manual generation
    - Usage: `python scripts/generate_types.py --server http://localhost:8080`
-
-6. ✅ Comprehensive API documentation
+4. ✅ API documentation
    - `docs/api/README.md` - Full API reference with examples
-   - `docs/api/protocol-compatibility.md` - Protocol mapping guide
    - HTTP REST, WebSocket, and SSE documentation
    - Error codes and SDK usage examples
 
 **Deliverables**:
 - ✅ OpenAPI spec at `/openapi.json`
 - ✅ TypeScript type generation script (`scripts/generate_types.py`)
-- ✅ Unified error handling via `ankaloop.protocol.ErrorCode`
 - ✅ API documentation in `docs/api/`
-- ✅ Protocol adapter in `ankaloop.protocol.ProtocolAdapter`
+- ✅ Unified server event model and error handling in `ankaloop.server`
 
-**Tests Added**:
-- ✅ `tests/test_protocol.py` - 35+ tests covering:
-  - Error code HTTP status mapping
-  - Protocol error conversion (dict, HTTP, WebSocket)
-  - ServerEvent ↔ WebSocket conversions
-  - ProtocolAdapter methods
+**Tests**:
+- ✅ `tests/test_server.py` and `tests/test_client.py` cover HTTP, WebSocket, and SSE behavior
 
 ---
 

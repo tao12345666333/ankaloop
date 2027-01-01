@@ -355,9 +355,37 @@ class ToolExecutor:
             prepared.pop("_session_id", None)
         return prepared
 
+    def _resolve_read_path(self, value: str) -> Path:
+        """Resolve a read path against configured read roots or the workspace."""
+        roots = self.config.chat.read_roots if self.config.chat else None
+        if roots is None:
+            return self.context.resolve_path(value)
+
+        candidate = Path(value).expanduser()
+        if not candidate.is_absolute():
+            candidate = self.context.workspace_root / candidate
+        resolved = candidate.resolve()
+
+        allowed_roots: list[Path] = []
+        for root in roots:
+            root_path = Path(root).expanduser()
+            if not root_path.is_absolute():
+                root_path = self.context.workspace_root / root_path
+            allowed_roots.append(root_path.resolve())
+
+        if not any(resolved.is_relative_to(root) for root in allowed_roots):
+            raise WorkspaceBoundaryError(f"Path is outside configured read_roots: {value}")
+        return resolved
+
     def _bind_arguments(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         args = dict(arguments)
-        if name in {"read_file", "write_file"} and isinstance(args.get("path"), str):
+        if name == "read_file" and isinstance(args.get("path"), str):
+            args["path"] = str(self._resolve_read_path(args["path"]))
+            if args.get("max_lines") is None:
+                default_max_lines = self.config.chat.default_max_lines if self.config.chat else None
+                if default_max_lines is not None and default_max_lines > 0:
+                    args["max_lines"] = default_max_lines
+        elif name == "write_file" and isinstance(args.get("path"), str):
             args["path"] = str(self.context.resolve_path(args["path"]))
         elif name == "grep":
             paths = args.get("paths")

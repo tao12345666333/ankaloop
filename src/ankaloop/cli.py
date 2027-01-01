@@ -245,23 +245,23 @@ def telegram_setup() -> None:
 @app.command("serve", help="Start AnkaLoop server for remote access via HTTP/WebSocket")
 def serve_command(
     host: Annotated[
-        str,
+        str | None,
         typer.Option(
             "--host",
             "-H",
             envvar="ANKA_HOST",
-            help="Host to bind the server to (env: ANKA_HOST)",
+            help="Host to bind the server to (env: ANKA_HOST; defaults to [server] host)",
         ),
-    ] = "127.0.0.1",
+    ] = None,
     port: Annotated[
-        int,
+        int | None,
         typer.Option(
             "--port",
             "-p",
             envvar="ANKA_PORT",
-            help="Port to listen on (env: ANKA_PORT)",
+            help="Port to listen on (env: ANKA_PORT; defaults to [server] port)",
         ),
-    ] = 8080,
+    ] = None,
     api_key: Annotated[
         str | None,
         typer.Option(
@@ -313,9 +313,11 @@ def serve_command(
     """
     from .server import run_server
     from .server.config import AuthConfig as RuntimeAuthConfig
+    from .server.config import CORSConfig as RuntimeCORSConfig
 
     cfg = load_config()
-    configured_auth = cfg.server.auth if cfg.server else None
+    server_cfg = cfg.server
+    configured_auth = server_cfg.auth if server_cfg else None
     if api_key:
         runtime_auth = RuntimeAuthConfig(enabled=True, api_key=api_key)
     elif configured_auth:
@@ -326,17 +328,37 @@ def serve_command(
     else:
         runtime_auth = RuntimeAuthConfig()
 
+    runtime_cors = RuntimeCORSConfig()
+    if server_cfg is not None:
+        runtime_cors = RuntimeCORSConfig(
+            enabled=server_cfg.cors.enabled,
+            allow_origins=list(server_cfg.cors.allow_origins),
+            allow_methods=list(server_cfg.cors.allow_methods),
+            allow_headers=list(server_cfg.cors.allow_headers),
+            allow_credentials=server_cfg.cors.allow_credentials,
+        )
+
+    resolved_host = host if host is not None else (server_cfg.host if server_cfg else "127.0.0.1")
+    resolved_port = port if port is not None else (server_cfg.port if server_cfg else 8080)
+    resolved_work_dir = work_dir
+    if resolved_work_dir is None and server_cfg and server_cfg.work_dir:
+        resolved_work_dir = Path(server_cfg.work_dir)
+
     if telegram_enabled:
-        _start_telegram_bot(work_dir)
+        _start_telegram_bot(resolved_work_dir)
 
     console.print("[green]Running without in-process daemon background orchestration.[/green]")
 
     run_server(
-        host=host,
-        port=port,
-        work_dir=str(work_dir) if work_dir else None,
+        host=resolved_host,
+        port=resolved_port,
+        work_dir=str(resolved_work_dir) if resolved_work_dir else None,
         reload=reload,
         auth=runtime_auth,
+        cors=runtime_cors,
+        session_timeout_minutes=server_cfg.session_timeout_minutes if server_cfg else None,
+        max_sessions=server_cfg.max_sessions if server_cfg else None,
+        default_agent=server_cfg.default_agent if server_cfg else None,
     )
 
 

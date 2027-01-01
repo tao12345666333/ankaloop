@@ -24,6 +24,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A standalone mention of an MCP server name now counts as an explicit mention for that server's
   tools, including after the tool list is frozen; naming a full tool alias still selects only that
   tool.
+- **HTTP server configuration and tool metadata**: `GET /api/v1/tools/categories` is no longer
+  shadowed by the `/{tool_name}` route, `GET /api/v1/tools` now includes the same parameter schemas
+  and MCP source metadata as the detail endpoint, and `anka serve` forwards `[server]` host, port,
+  work directory, CORS, session timeout, max sessions, and default agent settings while explicit
+  CLI flags still override them. CORS wildcard origins such as `http://localhost:*` now match
+  preflight requests.
+- **`read_file` and session limits honored**: `[chat] default_max_lines` and `[chat] read_roots`
+  now constrain `read_file`, and idle server sessions expire according to
+  `[server] session_timeout_minutes`.
+
+### Removed
+
+- Removed the unused `ankaloop.protocol` adapter package, the deprecated `message_queue`
+  compatibility layer, unused project-rules/event-bridge/patch helpers, the unused `sse-starlette`
+  dependency, and a duplicated tool-call pairing repair implementation.
 
 ## [0.20.0] — 2026-12-27
 
