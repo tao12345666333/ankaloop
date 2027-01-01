@@ -10,6 +10,7 @@ import pytest
 from ankaloop import tools as tools_module
 from ankaloop.config import AnkaloopConfig, ChatConfig
 from ankaloop.tools import (
+    ApplyPatchTool,
     BashTool,
     GrepTool,
     ReadFileTool,
@@ -152,6 +153,17 @@ def test_registry_reports_unbindable_arguments_without_raw_typeerror():
     assert result.error.startswith("Invalid arguments:")
     assert "Did you mean 'paths'?" in result.error
     assert "TypeError" not in result.error
+
+
+def test_apply_patch_tool_reports_the_changed_lines(tmp_path):
+    (tmp_path / "m.py").write_text("value = 1\n")
+    patch = "*** Begin Patch\n*** Update File: m.py\n@@\n-value = 1\n+value = 2\n*** End Patch"
+
+    result = ApplyPatchTool().execute(patch, _workspace_root=tmp_path)
+
+    assert result.success
+    assert "-value = 1" in result.content
+    assert "+value = 2" in result.content
 
 
 def test_edit_tool_enabled_controls_apply_patch_registry():

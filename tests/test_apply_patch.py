@@ -435,6 +435,10 @@ class TestApplyPatchText:
 
         changes = apply_patch_text(patch_text, tmp_path)
         assert len(changes) == 1  # One update operation
+        # The change carries the changed lines so the caller does not have to
+        # read the file back to see what the patch did.
+        assert "-        return a + b  # Bug!" in changes[0]["diff"]
+        assert "+        return a - b" in changes[0]["diff"]
 
         content = file_path.read_text()
         assert "return a - b" in content

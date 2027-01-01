@@ -31,6 +31,7 @@ import logging
 import re
 from contextlib import suppress
 from dataclasses import dataclass, field
+from difflib import unified_diff
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -264,6 +265,22 @@ class PatchParser:
         return op, i
 
 
+DIFF_SNIPPET_CHARS = 1500
+
+
+def _diff_snippet(before: str, after: str, max_chars: int = DIFF_SNIPPET_CHARS) -> str:
+    """Unified diff of one update, capped: the model sees what its patch changed.
+
+    Without it an edit result is only a line count, and models re-read the file
+    to find out what the file looks like now.
+    """
+    diff = list(unified_diff(before.splitlines(), after.splitlines(), lineterm="", n=1))
+    body = "\n".join(diff[2:])  # drop the ---/+++ header; the caller names the file
+    if len(body) > max_chars:
+        return body[:max_chars].rstrip() + "\n[... diff cut; read the file to see the rest]"
+    return body
+
+
 class PatchApplier:
     """Applies parsed patches to the filesystem."""
 
@@ -491,6 +508,7 @@ class PatchApplier:
                 "hunks_applied": len(op.hunks),
                 "deletions": total_deletions,
                 "additions": total_additions,
+                "diff": _diff_snippet(content, new_content),
             }
         )
         logger.info(f"Updated file: {file_path}" + (f" -> {target_path}" if op.move_to else ""))
