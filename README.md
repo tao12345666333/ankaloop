@@ -97,7 +97,7 @@ anka telegram setup
 | **Context** | Persistent sessions, `AGENTS.md` rules, progressive loading, and smart compaction |
 | **Memory** | Durable facts, episodic history, persona files, and full-text session search |
 | **Agents** | Built-in `coder`, `explorer`, `planner`, and `focused_coder` roles |
-| **Interfaces** | Rich terminal UI, FastAPI HTTP/WebSocket server, and Telegram bot |
+| **Interfaces** | Rich terminal UI, FastAPI HTTP/WebSocket server, ACP for other clients (T3 Code, Paseo, Lody, Zed, etc.), and Telegram bot |
 | **Research** | Built-in web search/fetch plus MCP integration over stdio and HTTP/SSE |
 | **Extensions** | Skills, slash commands, hooks, custom YAML agent specs, and an event bus |
 | **Automation** | Cron-compatible jobs for systemd, Kubernetes, and external schedulers |
@@ -108,8 +108,8 @@ anka telegram setup
 ```text
  CLI ───────────────┐
  HTTP / WebSocket ──┼──▶ Agent runtime ──▶ Tools / MCP ──▶ Your project
- Telegram ──────────┘         │
-                              ├── Sessions & memory
+ ACP (editors) ─────┤         │
+ Telegram ──────────┘         ├── Sessions & memory
                               ├── Skills & project rules
                               └── Subagents
 ```
@@ -140,6 +140,9 @@ anka mcp call --server custom --tool example_tool --args '{"query":"rust async"}
 anka serve
 anka attach http://localhost:8080
 
+# ACP agent for editor clients
+anka acp serve
+
 # Telegram
 anka telegram setup
 anka telegram start
@@ -163,6 +166,9 @@ active_provider = "primary"
 api_type = "openai"
 base_url = "https://api.example.com/v1"
 model = "provider/model-name"
+reasoning_effort = "high"
+# Levels this provider accepts; ACP clients render these in their reasoning picker.
+reasoning_effort_options = ["low", "high", "max"]
 ```
 
 Keep credentials out of version control and provide the key through the environment:
@@ -186,6 +192,8 @@ retry_base_delay_seconds = 0.5
 # Reasoning effort for models that support it:
 # none | minimal | low | medium | high | xhigh | max (unset or "auto" = provider default).
 # Can also be set per provider profile or through ANKA_REASONING_EFFORT.
+# Provider profiles can additionally declare reasoning_effort_options; ACP
+# clients expose that list as a per-session picker.
 reasoning_effort = "high"
 # Keep model reasoning on a separate channel (default): stream APIs emit `reasoning`
 # frames and responses carry `reasoning_content`. Set true to restore the legacy
@@ -366,6 +374,37 @@ docker run -p 8080:8080 \
 </details>
 
 For protocol details, see the [client/server architecture](docs/architecture/client-server.md).
+
+## Editor integration (ACP)
+
+AnkaLoop can run as an [Agent Client Protocol](https://agentclientprotocol.com/) agent, so
+editors and agent clients that speak ACP — Zed, T3 Code, and others — can drive it directly.
+
+```bash
+python -m pip install "ankaloop[acp]"
+anka acp serve                     # JSON-RPC over stdio
+anka acp serve --agent explorer    # pick a built-in agent type or agent spec
+```
+
+The client launches the command; AnkaLoop keeps using its own model, tools, skills, and
+sessions. Register it as a custom agent, for example in Zed's `settings.json`:
+
+```json
+{
+  "agent_servers": {
+    "AnkaLoop": { "type": "custom", "command": "anka", "args": ["acp", "serve"] }
+  }
+}
+```
+
+Each ACP session maps to one AnkaLoop session: prompts stream text, reasoning, tool calls, and
+context usage back to the client, `session/load` replays the stored conversation, cancelling a
+prompt stops the running turn, and `session/close` releases live resources while keeping the
+stored history available for a later load.
+
+When the active provider declares `reasoning_effort_options`, ACP clients can also show a
+per-session reasoning effort picker. Changing it only affects that session and is persisted with
+the session metadata; the global provider configuration stays untouched.
 
 ## Telegram
 

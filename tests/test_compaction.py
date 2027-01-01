@@ -24,6 +24,12 @@ from ankaloop.compaction import (
 class TestGetModelContextWindow:
     """Tests for dynamic context window resolution (config > calibrated > gateway > db > default)."""
 
+    @pytest.fixture(autouse=True)
+    def _no_models_cache(self):
+        """Keep the user's models.dev cache out of the exact-value assertions."""
+        with patch("ankaloop.models_db.load_models_cache", return_value=None):
+            yield
+
     def test_database_resolves_gateway_prefixed_and_suffixed_ids(self):
         """Gateway-prefixed and suffixed IDs resolve via the models.dev database."""
         from ankaloop.models_db import ModelInfo, ModelsDatabase, ProviderInfo

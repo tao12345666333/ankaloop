@@ -14,6 +14,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `search_mcp_tools` tool lets the model search or list MCP tools and activate the matches within
   the same turn. Activated tools stay pinned for later turns and respect `tool_tiers`; per-server
   wildcard keys such as `"mcp__context__*": "always"` or `"hidden"` are now supported.
+- **Agent Client Protocol (ACP) server**: `anka acp serve` exposes AnkaLoop to ACP clients
+  such as Zed and T3 Code over stdio (install with `pip install "ankaloop[acp]"`). Each ACP
+  session maps to an embedded session, so model, tools, skills, and stored history are the ones
+  AnkaLoop already uses. Prompts stream text, reasoning, tool calls, and context usage as
+  `session/update` events; `session/load` replays the stored conversation; `session/list` shows
+  sessions with a stored transcript; `session/cancel` stops the running turn and answers
+  `stopReason: "cancelled"`; `session/close` releases a session's live resources while keeping
+  its stored history.
 
 ### Fixed
 
@@ -33,6 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`read_file` and session limits honored**: `[chat] default_max_lines` and `[chat] read_roots`
   now constrain `read_file`, and idle server sessions expire according to
   `[server] session_timeout_minutes`.
+- **`llm.usage` reaches turn stream subscribers**: per-model-call token usage and context
+  occupancy were only delivered to event callbacks and the timeline. They are now published on
+  the turn stream too, so transports that relay a turn's events can report usage.
 
 ### Removed
 
