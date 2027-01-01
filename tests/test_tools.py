@@ -18,7 +18,9 @@ from ankaloop.tools import (
     ToolResult,
     WebFetchTool,
     WebSearchTool,
+    collapse_carriage_returns,
     get_tool_registry,
+    truncate_middle,
 )
 
 
@@ -75,10 +77,47 @@ def test_bash_tool_truncates_large_output():
     result = tool.execute(command="printf '%*s' 7000 '' | tr ' ' x")
 
     assert result.success
-    assert len(result.content) <= tool.MAX_OUTPUT_CHARS
-    assert "...[truncated]" in result.content
+    assert "chars omitted" in result.content
     assert result.metadata["truncated"] is True
     assert result.metadata["original_output_length"] > tool.MAX_OUTPUT_CHARS
+
+
+def test_truncate_middle_keeps_the_head_and_a_larger_tail():
+    lines = [f"line {index:04d} xxxxxx" for index in range(1000)]
+    text = "\n".join(lines) + "\nlast error here\n"
+
+    truncated, was_truncated = truncate_middle(text, 600)
+
+    assert was_truncated
+    assert truncated.startswith("line 0000")
+    assert truncated.endswith("last error here\n")
+    head, _, rest = truncated.partition("\n[... ")
+    tail = rest.partition(" ...]\n")[2]
+    assert len(tail) > len(head)
+    match = re.search(r"lines (\d+)-(\d+) of 1001", rest)
+    assert match is not None
+    first_omitted, last_omitted = map(int, match.groups())
+    assert first_omitted == len(head.splitlines()) + 1
+    assert last_omitted == 1001 - tail.count("\n")
+    assert "full.log" not in rest
+
+
+def test_truncate_middle_points_at_the_saved_output():
+    text = "\n".join(f"row {index}" for index in range(500))
+
+    truncated, _ = truncate_middle(text, 400, full_path="/tmp/full.log")
+
+    assert "/tmp/full.log" in truncated
+    assert "grep -n PATTERN /tmp/full.log" in truncated
+    assert "sed -n 'START,ENDp' /tmp/full.log" in truncated
+
+
+def test_truncate_middle_leaves_short_output_alone():
+    assert truncate_middle("hello", 100) == ("hello", False)
+
+
+def test_collapse_carriage_returns_keeps_the_last_frame():
+    assert collapse_carriage_returns("10%\r50%\r100%\ndone\r\nnext") == "100%\ndone\nnext"
 
 
 def test_think_tool():
