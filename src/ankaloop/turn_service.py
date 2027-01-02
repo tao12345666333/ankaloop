@@ -340,13 +340,13 @@ class TurnService:
 
                 if not self._agent.ephemeral:
                     # Best-effort projections for normal persistent conversations.
+                    history_user = user_input
+                    image_count = len(images or [])
+                    if image_count:
+                        marker = f"[{image_count} image(s) attached]"
+                        history_user = f"{user_input}\n{marker}" if user_input else marker
                     try:
                         memory_mgr = self._agent._memory_manager(self._agent._resolve_memory_project_root(work_dir))
-                        history_user = user_input
-                        image_count = len(images or [])
-                        if image_count:
-                            marker = f"[{image_count} image(s) attached]"
-                            history_user = f"{user_input}\n{marker}" if user_input else marker
                         summary = self._agent._format_conversation_history_entry(history_user, result)
                         memory_mgr.append_history(
                             content=summary,

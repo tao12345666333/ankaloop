@@ -961,6 +961,13 @@ Use relative paths from current working directory."""
             if image_mime is not None:
                 import base64
 
+                size = file_path.stat().st_size
+                if size > content_mod.MAX_IMAGE_BYTES:
+                    return ToolResult(
+                        success=False,
+                        content="",
+                        error=(f"Image is {size} bytes; the inline image limit is {content_mod.MAX_IMAGE_BYTES} bytes"),
+                    )
                 data = file_path.read_bytes()
                 if len(data) > content_mod.MAX_IMAGE_BYTES:
                     return ToolResult(

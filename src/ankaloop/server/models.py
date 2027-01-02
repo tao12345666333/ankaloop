@@ -91,10 +91,10 @@ class ImageInput(BaseModel):
 
     type: Literal["image"] = "image"
     data: str = Field(..., description="Base64-encoded image data")
-    mime_type: str = Field(
-        "image/png",
+    mime_type: str | None = Field(
+        None,
         validation_alias=AliasChoices("mime_type", "mimeType"),
-        description="Image media type (for example image/png)",
+        description="Image media type (for example image/png); inferred from the data when omitted",
     )
 
 

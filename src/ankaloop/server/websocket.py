@@ -408,21 +408,13 @@ async def handle_prompt(websocket: WebSocket, msg_id: str, payload: dict[str, An
 
         # Stream response or command side effects
         if routed.action == "prompt":
-            if images:
-                handle = await session_manager.submit_prompt(
-                    session_id=session_id,
-                    content=routed.content,
-                    stream=True,
-                    priority=payload.get("priority", "normal"),
-                    images=images,
-                )
-            else:
-                handle = await session_manager.submit_prompt(
-                    session_id=session_id,
-                    content=routed.content,
-                    stream=True,
-                    priority=payload.get("priority", "normal"),
-                )
+            handle = await session_manager.submit_prompt(
+                session_id=session_id,
+                content=routed.content,
+                stream=True,
+                priority=payload.get("priority", "normal"),
+                images=images,
+            )
             keepalive = get_server_config().stream_keepalive_seconds
             async for frame in turn_frames(handle, session_id, keepalive_interval=keepalive):
                 await connection_manager.send(

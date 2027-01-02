@@ -373,18 +373,6 @@ class SessionManager:
     ):
         """Submit a prompt through the session's sole runtime owner."""
         session = await self.get_session(session_id)
-        if images:
-            return await self.session_service.submit(
-                session.agent,
-                content,
-                work_dir=work_dir or Path(session.cwd),
-                stream=stream,
-                show_progress=False,
-                priority=priority,
-                reject_if_busy=reject_if_busy,
-                on_event=lambda event: self._on_turn_event(session, event),
-                images=images,
-            )
         return await self.session_service.submit(
             session.agent,
             content,
@@ -394,6 +382,7 @@ class SessionManager:
             priority=priority,
             reject_if_busy=reject_if_busy,
             on_event=lambda event: self._on_turn_event(session, event),
+            images=images,
         )
 
     def _on_turn_event(self, session: ManagedSession, event: TurnEvent) -> None:
@@ -450,23 +439,14 @@ class SessionManager:
         Raises:
             SessionNotFoundError: If session is not found.
         """
-        if images:
-            handle = await self.submit_prompt(
-                session_id,
-                content,
-                work_dir=work_dir,
-                stream=stream,
-                priority=priority,
-                images=images,
-            )
-        else:
-            handle = await self.submit_prompt(
-                session_id,
-                content,
-                work_dir=work_dir,
-                stream=stream,
-                priority=priority,
-            )
+        handle = await self.submit_prompt(
+            session_id,
+            content,
+            work_dir=work_dir,
+            stream=stream,
+            priority=priority,
+            images=images,
+        )
         try:
             yield await handle.wait()
         except Exception as e:

@@ -74,8 +74,9 @@ def validate_image(image: Any) -> dict[str, str]:
     """Validate one image input dict and return its canonical block.
 
     Accepts ``{"data": "<base64>", "mime_type": "image/png"}`` (also
-    ``mimeType`` and an optional ``"type": "image"``). The declared MIME type
-    must be a supported image type and agree with the sniffed magic bytes.
+    ``mimeType`` and an optional ``"type": "image"``). When ``mime_type`` is
+    omitted it is inferred from the magic bytes; when declared it must be a
+    supported image type and agree with the magic bytes.
     """
     if not isinstance(image, Mapping):
         raise ImageInputError("image must be an object with base64 data")
@@ -94,21 +95,27 @@ def validate_image(image: Any) -> dict[str, str]:
         raise ImageInputError("image data is empty")
     if len(decoded) > MAX_IMAGE_BYTES:
         raise ImageInputError(f"image is {len(decoded)} bytes; the limit is {MAX_IMAGE_BYTES}")
-    mime = _normalize_mime(image.get("mime_type", image.get("mimeType")))
-    if mime not in IMAGE_MIME_TYPES:
-        raise ImageInputError(f"unsupported image type {mime!r}; expected one of {', '.join(IMAGE_MIME_TYPES)}")
+    raw_mime = str(image.get("mime_type", image.get("mimeType")) or "").strip()
+    declared_mime = _normalize_mime(raw_mime) if raw_mime else None
+    if declared_mime is not None and declared_mime not in IMAGE_MIME_TYPES:
+        raise ImageInputError(
+            f"unsupported image type {declared_mime!r}; expected one of {', '.join(IMAGE_MIME_TYPES)}"
+        )
     sniffed = detect_image_mime(decoded)
     if sniffed is None:
         raise ImageInputError("image data is not a supported image (png, jpeg, gif, webp)")
-    if sniffed != mime:
-        raise ImageInputError(f"declared image type {mime!r} does not match the data ({sniffed!r})")
+    if declared_mime is not None and sniffed != declared_mime:
+        raise ImageInputError(f"declared image type {declared_mime!r} does not match the data ({sniffed!r})")
+    mime = declared_mime or sniffed
     return image_block(base64.b64encode(decoded).decode("ascii"), mime)
 
 
 def normalize_images(images: Iterable[Any] | None) -> list[dict[str, str]]:
     """Validate a sequence of image inputs into canonical blocks."""
-    if not images:
+    if images is None:
         return []
+    if isinstance(images, (str, bytes, bytearray, Mapping)) or not isinstance(images, Iterable):
+        raise ImageInputError("images must be a list of image objects")
     items = list(images)
     if len(items) > MAX_IMAGES:
         raise ImageInputError(f"at most {MAX_IMAGES} images per message")
@@ -159,6 +166,15 @@ def content_images(content: Any) -> list[dict[str, Any]]:
 
 def content_has_images(content: Any) -> bool:
     return bool(content_images(content))
+
+
+def messages_have_images(messages: Iterable[Mapping[str, Any]]) -> bool:
+    """Whether any message carries a canonical image block."""
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, list) and any(is_image_block(block) for block in content):
+            return True
+    return False
 
 
 def prepend_text(content: Any, prefix: str) -> Any:

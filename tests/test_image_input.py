@@ -78,6 +78,17 @@ def test_validate_image_accepts_camel_case_mime_and_type():
     assert block == PNG_BLOCK
 
 
+def test_validate_image_infers_mime_when_omitted():
+    assert validate_image({"data": PNG_B64}) == PNG_BLOCK
+    assert validate_image({"data": PNG_B64, "mime_type": ""}) == PNG_BLOCK
+    jpeg_b64 = base64.b64encode(b"\xff\xd8\xff\xe0" + b"\x00" * 8).decode()
+    assert validate_image({"data": jpeg_b64}) == {
+        "type": "image",
+        "data": jpeg_b64,
+        "mime_type": "image/jpeg",
+    }
+
+
 @pytest.mark.parametrize(
     "bad, match",
     [
@@ -107,6 +118,14 @@ def test_normalize_images_caps_the_image_count():
 
     with pytest.raises(ImageInputError, match=f"at most {MAX_IMAGES}"):
         normalize_images([PNG_INPUT] * (MAX_IMAGES + 1))
+
+
+@pytest.mark.parametrize("bad", [5, "not-a-list", PNG_INPUT])
+def test_normalize_images_rejects_non_sequence_payloads(bad):
+    from ankaloop.content import normalize_images
+
+    with pytest.raises(ImageInputError, match="list of image objects"):
+        normalize_images(bad)
 
 
 def test_build_user_content_keeps_strings_for_text_only():
@@ -546,6 +565,17 @@ def test_server_prompt_accepts_images_and_rejects_invalid_ones():
     assert r.status_code == 200
     assert requests[0].prompt == "what is this"
     assert requests[0].images == (PNG_BLOCK,)
+
+    inferred = client.post(
+        f"/api/v1/sessions/{session_id}/prompt",
+        json={
+            "content": "what is this",
+            "images": [{"data": PNG_B64}],
+            "stream": False,
+        },
+    )
+    assert inferred.status_code == 200
+    assert requests[1].images == (PNG_BLOCK,)
 
     bad = client.post(
         f"/api/v1/sessions/{session_id}/prompt",

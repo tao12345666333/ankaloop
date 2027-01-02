@@ -915,17 +915,6 @@ class Agent:
             MaxStepsReached: If max steps exceeded
             BusyError: If session is busy and queue_if_busy is False
         """
-        if images:
-            return await self.services.session_service.run(
-                self,
-                user_input,
-                work_dir=work_dir,
-                stream=stream,
-                show_progress=show_progress,
-                priority=priority,
-                reject_if_busy=not queue_if_busy,
-                images=images,
-            )
         return await self.services.session_service.run(
             self,
             user_input,
@@ -934,6 +923,7 @@ class Agent:
             show_progress=show_progress,
             priority=priority,
             reject_if_busy=not queue_if_busy,
+            images=images,
         )
 
     async def submit(
@@ -948,17 +938,6 @@ class Agent:
         images: list[dict[str, Any]] | None = None,
     ) -> TurnHandle:
         """Submit a turn and return a handle that owns its eventual result."""
-        if images:
-            return await self.services.session_service.submit(
-                self,
-                user_input,
-                work_dir=work_dir,
-                stream=stream,
-                show_progress=show_progress,
-                priority=priority,
-                reject_if_busy=reject_if_busy,
-                images=images,
-            )
         return await self.services.session_service.submit(
             self,
             user_input,
@@ -967,6 +946,7 @@ class Agent:
             show_progress=show_progress,
             priority=priority,
             reject_if_busy=reject_if_busy,
+            images=images,
         )
 
     async def _submit_turn(
@@ -986,17 +966,9 @@ class Agent:
                 raise RuntimeClosedError(f"Agent session {self.session_id} is closed")
             if reject_if_busy and self._runtime.is_busy:
                 raise BusyError(f"Session {self.session_id} is busy processing another request")
-            if images:
-                return await self._runtime.submit(
-                    user_input,
-                    images=images,
-                    work_dir=work_dir,
-                    stream=stream,
-                    show_progress=show_progress,
-                    priority=priority,
-                )
             return await self._runtime.submit(
                 user_input,
+                images=images,
                 work_dir=work_dir,
                 stream=stream,
                 show_progress=show_progress,
@@ -1110,25 +1082,15 @@ class Agent:
         for steer in steers:
             images.extend(content_images(steer))
         follow_text = "\n\n".join(text for text in texts if text)
-        if images:
-            handle = await self.services.session_service.submit(
-                self,
-                follow_text,
-                work_dir=request.work_dir,
-                stream=request.stream,
-                show_progress=request.show_progress,
-                priority=request.priority,
-                images=images,
-            )
-        else:
-            handle = await self.services.session_service.submit(
-                self,
-                follow_text,
-                work_dir=request.work_dir,
-                stream=request.stream,
-                show_progress=request.show_progress,
-                priority=request.priority,
-            )
+        handle = await self.services.session_service.submit(
+            self,
+            follow_text,
+            work_dir=request.work_dir,
+            stream=request.stream,
+            show_progress=request.show_progress,
+            priority=request.priority,
+            images=images,
+        )
         if current is not None and current is not handle:
             handle.inherit_event_callbacks(current)
         self._emit_event(
@@ -1158,9 +1120,7 @@ class Agent:
         images: list[dict[str, Any]] | None = None,
     ) -> str:
         """Compatibility proxy to the transactional turn service."""
-        if images:
-            return await self.turn_service.process_message(user_input, work_dir, stream, show_progress, images=images)
-        return await self.turn_service.process_message(user_input, work_dir, stream, show_progress)
+        return await self.turn_service.process_message(user_input, work_dir, stream, show_progress, images=images)
 
     def _settle_tool_operation(
         self,

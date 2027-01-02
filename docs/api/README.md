@@ -258,7 +258,7 @@ Send a prompt to a session and wait for the final response. For incremental outp
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `content` | string | Yes | Prompt content; leading slash commands are routed by the interaction layer |
-| `images` | array | No | Inline images (`data` base64 + `mime_type`; PNG, JPEG, GIF or WebP, up to 8 MB each and 8 per message). Requires a model with image input (see [Image input](#image-input)) |
+| `images` | array | No | Inline images (`data` base64; optional `mime_type`, inferred from the data when omitted; PNG, JPEG, GIF or WebP, up to 8 MB each and 8 per message). Requires a model with image input (see [Image input](#image-input)) |
 | `priority` | string | No | `low`, `normal` (default), `high`, or `urgent` |
 | `conflict_strategy` | string | No | `queue` (default) or `reject` when the session is busy |
 | `stream` | boolean | No | Accepted by the model (default `true`); this endpoint still returns the final response |
@@ -413,8 +413,9 @@ an unknown session returns `404` with `SESSION_NOT_FOUND`.
 Prompts and steers may carry inline images. They are stored with the message as canonical
 content blocks (`{"type": "image", "data": "<base64>", "mime_type": "image/png"}`) and sent to
 the model as provider-native image parts (OpenAI `image_url` / Responses `input_image` /
-Anthropic base64 image blocks). Images stay in the session history, so switching to a vision
-model later still sends them.
+Anthropic base64 image blocks). `mime_type` is optional when sending an image: it is inferred
+from the image bytes, while an explicit value must match them. Images stay in the session
+history, so switching to a vision model later still sends them.
 
 Whether images are actually sent is decided per request from the model's declared capability:
 

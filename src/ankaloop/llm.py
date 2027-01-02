@@ -31,6 +31,7 @@ from .content import (
     downgrade_images_for_model,
     image_data_url,
     is_image_block,
+    messages_have_images,
     openai_content_parts,
 )
 from .user_agent import default_headers
@@ -719,6 +720,8 @@ def _prepare_chat_completion_messages(
     * images are downgraded to placeholders first when the model does not
       declare image input.
     """
+    if not any(isinstance(message.get("content"), list) for message in messages):
+        return list(messages)
     prepared = downgrade_images_for_model(messages, supports_images)
     out: list[Message] = []
     pending_images: list[dict[str, Any]] = []
@@ -876,6 +879,7 @@ class BaseLLMClient(ABC):
         self._extra_headers = dict(extra_headers) if extra_headers else None
         self._prompt_cache = normalize_prompt_cache_policy(prompt_cache)
         self._request_limit_cache: dict[str, tuple[int, int, bool]] = {}
+        self._supports_images_cache: dict[tuple[str, str | None, bool | None], bool] = {}
         self._context_overflow_callback: Any | None = None
 
     def invalidate_request_limit_cache(self) -> None:
@@ -883,6 +887,9 @@ class BaseLLMClient(ABC):
         cache = getattr(self, "_request_limit_cache", None)
         if isinstance(cache, dict):
             cache.clear()
+        image_cache = getattr(self, "_supports_images_cache", None)
+        if isinstance(image_cache, dict):
+            image_cache.clear()
 
     def _resolve_model_limits(self, model: str) -> tuple[int, int, bool]:
         """Resolve ``(context_window, configured_output, is_authoritative)`` for ``model``."""
@@ -930,13 +937,22 @@ class BaseLLMClient(ABC):
         model_config_id = getattr(model_config, "model_id", None)
         if (model_config_id and model_config_id != model) or (model != configured_model and model_config_id != model):
             model_config = None
-        from .models_db import resolve_model_supports_images
+        provider_id = getattr(self, "_provider_id", None)
+        explicit = getattr(model_config, "supports_images", None) if model_config is not None else None
+        cache = getattr(self, "_supports_images_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._supports_images_cache = cache
+        key = (model, provider_id, explicit)
+        if key not in cache:
+            from .models_db import resolve_model_supports_images
 
-        return resolve_model_supports_images(
-            model,
-            provider_id=getattr(self, "_provider_id", None),
-            model_config=model_config,
-        )
+            cache[key] = resolve_model_supports_images(
+                model,
+                provider_id=provider_id,
+                model_config=model_config,
+            )
+        return bool(cache[key])
 
     def _clamp_auto_output_limit(
         self,
@@ -1273,7 +1289,7 @@ class AnyLLMClient(BaseLLMClient):
         prompt_cache_key = kwargs.pop("prompt_cache_key", None)
         messages = _prepare_chat_completion_messages(
             messages,
-            supports_images=self._supports_images(model),
+            supports_images=messages_have_images(messages) and self._supports_images(model),
             anthropic_tools=getattr(self, "provider", None) == "anthropic",
         )
         output_limits = (
@@ -1477,7 +1493,7 @@ class AnyLLMClient(BaseLLMClient):
         prompt_cache_key = kwargs.pop("prompt_cache_key", None)
         messages = _prepare_chat_completion_messages(
             messages,
-            supports_images=self._supports_images(model),
+            supports_images=messages_have_images(messages) and self._supports_images(model),
             anthropic_tools=getattr(self, "provider", None) == "anthropic",
         )
         output_limits = (
@@ -1784,7 +1800,13 @@ class OpenAIResponsesClient(BaseLLMClient):
         )
         params: dict[str, Any] = {
             "model": model,
-            "input_data": cast(Any, _responses_input_items(messages, supports_images=self._supports_images(model))),
+            "input_data": cast(
+                Any,
+                _responses_input_items(
+                    messages,
+                    supports_images=messages_have_images(messages) and self._supports_images(model),
+                ),
+            ),
             "tools": resp_tools,
             "allow_running_loop": True,
             **kwargs,
@@ -1866,7 +1888,13 @@ class OpenAIResponsesClient(BaseLLMClient):
         )
         params: dict[str, Any] = {
             "model": model,
-            "input_data": cast(Any, _responses_input_items(messages, supports_images=self._supports_images(model))),
+            "input_data": cast(
+                Any,
+                _responses_input_items(
+                    messages,
+                    supports_images=messages_have_images(messages) and self._supports_images(model),
+                ),
+            ),
             "tools": response_tools,
             **kwargs,
         }

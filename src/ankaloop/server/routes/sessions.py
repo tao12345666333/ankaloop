@@ -64,16 +64,13 @@ async def _enqueue_agent_prompt(
 ):
     """Submit a queued prompt and return its owned turn handle and position."""
     position = session.agent.queued_count() + 1
-    kwargs: dict[str, Any] = {}
-    if images:
-        kwargs["images"] = images
     handle = await session_manager.submit_prompt(
         session_id=session.id,
         content=content,
         work_dir=Path(session.cwd),
         stream=request.stream,
         priority=request.priority.value,
-        **kwargs,
+        images=images,
     )
     return handle, position
 
@@ -250,13 +247,12 @@ async def send_prompt(session_id: str, request: PromptRequest) -> PromptResponse
             )
         )
 
-        submit_kwargs: dict[str, Any] = {"images": images} if images else {}
         handle = await session_manager.submit_prompt(
             session_id=session_id,
             content=routed.content,
             stream=False,
             priority=request.priority.value,
-            **submit_kwargs,
+            images=images,
         )
         response_text = await handle.wait()
         outcome = handle.outcome
@@ -344,13 +340,12 @@ async def send_prompt_stream(session_id: str, request: PromptRequest) -> Streami
         message_id = f"msg-{uuid.uuid4().hex[:12]}"
         try:
             if routed.action == "prompt":
-                submit_kwargs: dict[str, Any] = {"images": images} if images else {}
                 handle = await session_manager.submit_prompt(
                     session_id=session_id,
                     content=routed.content,
                     stream=True,
                     priority=request.priority.value,
-                    **submit_kwargs,
+                    images=images,
                 )
                 message_id = handle.id
                 keepalive = get_server_config().stream_keepalive_seconds

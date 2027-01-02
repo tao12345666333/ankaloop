@@ -334,23 +334,14 @@ class EmbeddedClient(BaseClient):
 
         try:
             work_dir = Path(session.cwd) if session.cwd else None
-            if images:
-                response = await self.services.session_service.run(
-                    session.agent,
-                    content,
-                    work_dir=work_dir,
-                    stream=False,
-                    show_progress=False,
-                    images=images,
-                )
-            else:
-                response = await self.services.session_service.run(
-                    session.agent,
-                    content,
-                    work_dir=work_dir,
-                    stream=False,
-                    show_progress=False,
-                )
+            response = await self.services.session_service.run(
+                session.agent,
+                content,
+                work_dir=work_dir,
+                stream=False,
+                show_progress=False,
+                images=images,
+            )
             return response if isinstance(response, str) else ""
         except Exception as e:
             raise SessionError(f"Prompt failed: {e}", session_id=session.id) from e
@@ -375,23 +366,14 @@ class EmbeddedClient(BaseClient):
         try:
             work_dir = Path(session.cwd) if session.cwd else None
 
-            if images:
-                response = await self.services.session_service.run(
-                    session.agent,
-                    content,
-                    work_dir=work_dir,
-                    stream=True,
-                    show_progress=False,
-                    images=images,
-                )
-            else:
-                response = await self.services.session_service.run(
-                    session.agent,
-                    content,
-                    work_dir=work_dir,
-                    stream=True,
-                    show_progress=False,
-                )
+            response = await self.services.session_service.run(
+                session.agent,
+                content,
+                work_dir=work_dir,
+                stream=True,
+                show_progress=False,
+                images=images,
+            )
             yield ResponseChunk(
                 content=response,
                 chunk_type="text",

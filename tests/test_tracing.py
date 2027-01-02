@@ -509,6 +509,27 @@ class TestContent:
         assert out[1]["parts"][-1] == {"type": "tool_call", "id": "c1", "name": "bash", "arguments": "{}"}
         assert out[2] == {"role": "tool", "parts": [{"type": "tool_call_response", "id": "c1", "result": "out"}]}
 
+    def test_messages_to_genai_strips_tool_image_data(self):
+        msgs = [
+            {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "content": [
+                    {"type": "text", "text": "Read image file a.png [image/png]"},
+                    {"type": "image", "data": "secret-image-bytes", "mime_type": "image/png"},
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "c2",
+                "content": [{"type": "image", "data": "more-secret-bytes", "mime_type": "image/png"}],
+            },
+        ]
+        out = content.messages_to_genai(msgs)
+        assert out[0]["parts"][0]["result"] == "Read image file a.png [image/png]\n[1 image(s) attached]"
+        assert out[1]["parts"][0]["result"] == "[1 image(s) attached]"
+        assert "secret" not in json.dumps(out)
+
     @pytest.mark.asyncio
     async def test_capture_content_records_messages_and_tool_io(self, agent, exporter, tmp_path):
         exporter.clear()
