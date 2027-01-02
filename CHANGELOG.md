@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Image input for prompts, steering and tool results**: prompts (`/prompt`, `/prompt/stream`,
+  `/steer`, WebSocket and the HTTP/embedded clients) accept an optional `images` list of inline
+  base64 images (`png`/`jpeg`/`gif`/`webp`, up to 8 MB each). `mime_type` may be omitted and is
+  then inferred from the image bytes. Images become canonical content
+  blocks in the session history and are converted per provider (OpenAI `image_url`, Responses
+  `input_image`, Anthropic base64 image blocks). Image support follows the model capability gate:
+  `[chat.model_config] supports_images` wins, then models.dev input modalities, otherwise the
+  model defaults to text-only and receives the placeholder `(image omitted: model does not support
+  images)` instead of a provider error. `read_file` now reads image files as image blocks too.
+
 ## [0.21.0] — 2027-01-01
 
 ### Added

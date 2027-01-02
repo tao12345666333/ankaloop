@@ -369,6 +369,7 @@ class SessionManager:
         priority: str = "normal",
         *,
         reject_if_busy: bool = False,
+        images: list[dict[str, Any]] | None = None,
     ):
         """Submit a prompt through the session's sole runtime owner."""
         session = await self.get_session(session_id)
@@ -381,6 +382,7 @@ class SessionManager:
             priority=priority,
             reject_if_busy=reject_if_busy,
             on_event=lambda event: self._on_turn_event(session, event),
+            images=images,
         )
 
     def _on_turn_event(self, session: ManagedSession, event: TurnEvent) -> None:
@@ -420,6 +422,7 @@ class SessionManager:
         work_dir: Path | None = None,
         stream: bool = True,
         priority: str = "normal",
+        images: list[dict[str, Any]] | None = None,
     ):
         """Send a prompt to a session.
 
@@ -442,6 +445,7 @@ class SessionManager:
             work_dir=work_dir,
             stream=stream,
             priority=priority,
+            images=images,
         )
         try:
             yield await handle.wait()

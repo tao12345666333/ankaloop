@@ -291,6 +291,7 @@ class EmbeddedClient(BaseClient):
         *,
         stream: bool = True,
         priority: str = "normal",
+        images: list[dict[str, Any]] | None = None,
     ) -> str | AsyncIterator[ResponseChunk]:
         """Send a prompt to a session.
 
@@ -310,14 +311,15 @@ class EmbeddedClient(BaseClient):
         session = self._sessions[session_id]
 
         if stream:
-            return self._stream_prompt(session, content)
+            return self._stream_prompt(session, content, images)
         else:
-            return await self._non_stream_prompt(session, content)
+            return await self._non_stream_prompt(session, content, images)
 
     async def _non_stream_prompt(
         self,
         session: EmbeddedSession,
         content: str,
+        images: list[dict[str, Any]] | None = None,
     ) -> str:
         """Send a non-streaming prompt.
 
@@ -338,6 +340,7 @@ class EmbeddedClient(BaseClient):
                 work_dir=work_dir,
                 stream=False,
                 show_progress=False,
+                images=images,
             )
             return response if isinstance(response, str) else ""
         except Exception as e:
@@ -347,6 +350,7 @@ class EmbeddedClient(BaseClient):
         self,
         session: EmbeddedSession,
         content: str,
+        images: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[ResponseChunk]:
         """Stream a prompt response.
 
@@ -368,6 +372,7 @@ class EmbeddedClient(BaseClient):
                 work_dir=work_dir,
                 stream=True,
                 show_progress=False,
+                images=images,
             )
             yield ResponseChunk(
                 content=response,

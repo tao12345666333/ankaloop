@@ -68,7 +68,12 @@ class ProgressiveToolView:
         # and invalidate the entire conversation KV cache on later turns;
         # only explicit user tool mentions expand the frozen set.
         strict_frozen = bool(freeze_existing and pinned)
-        conversation_text = "\n".join(str(m.get("content", "")) for m in conversation)
+        from ..content import content_has_images, content_text
+
+        conversation_text = "\n".join(
+            content_text(m.get("content", "")) + (" [image attached]" if content_has_images(m.get("content")) else "")
+            for m in conversation
+        )
 
         tool_map = {self._tool_name(spec): spec for spec in tools if self._tool_name(spec)}
         relevant_tools = self._find_explicit_tool_mentions(user_input, set(tool_map.keys()))

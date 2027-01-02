@@ -16,17 +16,24 @@ from typing import Any, cast
 import httpx
 from rich.console import Console
 
+from . import content as content_mod
 from .mcp_discovery import get_search_mcp_tools_schema
 
 
 @dataclass
 class ToolResult:
-    """Result of tool execution."""
+    """Result of tool execution.
+
+    ``images`` carries canonical image content blocks (for example from
+    ``read_file`` on a PNG); ``content``/``metadata`` stay text-only for
+    events, UI rendering and history summaries.
+    """
 
     success: bool
     content: str
     metadata: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
+    images: list[dict[str, Any]] = field(default_factory=list)
 
     def model_text(self) -> str:
         """Return what the model should see for this result.
@@ -894,7 +901,10 @@ class ReadFileTool(BaseTool):
 
     @property
     def description(self) -> str:
-        return """Read a text file from the local workspace.
+        return """Read a file from the local workspace.
+
+Supports text files and images (png, jpeg, gif, webp): image files are attached
+to the conversation for the model to see.
 
 Modes:
 - slice (default): Read specific line ranges. Use 'ranges' parameter.
@@ -944,6 +954,39 @@ Use relative paths from current working directory."""
 
             if not file_path.is_file():
                 return ToolResult(success=False, content="", error=f"Path is a directory, not a file: {file_path}")
+
+            with file_path.open("rb") as handle:
+                header = handle.read(16)
+            image_mime = content_mod.detect_image_mime(header)
+            if image_mime is not None:
+                import base64
+
+                size = file_path.stat().st_size
+                if size > content_mod.MAX_IMAGE_BYTES:
+                    return ToolResult(
+                        success=False,
+                        content="",
+                        error=(f"Image is {size} bytes; the inline image limit is {content_mod.MAX_IMAGE_BYTES} bytes"),
+                    )
+                data = file_path.read_bytes()
+                if len(data) > content_mod.MAX_IMAGE_BYTES:
+                    return ToolResult(
+                        success=False,
+                        content="",
+                        error=(
+                            f"Image is {len(data)} bytes; the inline image limit is {content_mod.MAX_IMAGE_BYTES} bytes"
+                        ),
+                    )
+                return ToolResult(
+                    success=True,
+                    content=f"Read image file {path} [{image_mime}]",
+                    images=[content_mod.image_block(base64.b64encode(data).decode("ascii"), image_mime)],
+                    metadata={
+                        "file_path": str(file_path),
+                        "mime_type": image_mime,
+                        "bytes": len(data),
+                    },
+                )
 
             if mode == "indentation":
                 return self._read_indentation_mode(

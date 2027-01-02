@@ -76,6 +76,7 @@ class TurnRequest:
     stream: bool
     show_progress: bool
     priority: MessagePriority
+    images: tuple[dict[str, Any], ...] = ()
     created_at: datetime = field(default_factory=datetime.now)
     trace_context: Mapping[str, str] = field(default_factory=dict)
     """W3C trace-context carrier captured at submit time (empty when untraced)."""
@@ -505,16 +506,20 @@ class SessionRuntime:
         self,
         prompt: str,
         *,
+        images: list[dict[str, Any]] | None = None,
         work_dir: Path | None = None,
         stream: bool = True,
         show_progress: bool = True,
         priority: MessagePriority = MessagePriority.NORMAL,
     ) -> TurnHandle:
         """Submit a turn and return its independent handle."""
+        from .content import normalize_images
+
         request = TurnRequest(
             id=f"turn-{uuid.uuid4().hex[:12]}",
             session_id=self.session_id,
             prompt=prompt,
+            images=tuple(normalize_images(images)),
             work_dir=work_dir.resolve() if work_dir else None,
             stream=stream,
             show_progress=show_progress,

@@ -246,7 +246,10 @@ Send a prompt to a session and wait for the final response. For incremental outp
 **Request Body**:
 ```json
 {
-  "content": "Help me refactor this code",
+  "content": "What is in this screenshot?",
+  "images": [
+    {"data": "<base64-encoded PNG>", "mime_type": "image/png"}
+  ],
   "priority": "normal",
   "conflict_strategy": "queue"
 }
@@ -255,6 +258,7 @@ Send a prompt to a session and wait for the final response. For incremental outp
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `content` | string | Yes | Prompt content; leading slash commands are routed by the interaction layer |
+| `images` | array | No | Inline images (`data` base64; optional `mime_type`, inferred from the data when omitted; PNG, JPEG, GIF or WebP, up to 8 MB each and 8 per message). Requires a model with image input (see [Image input](#image-input)) |
 | `priority` | string | No | `low`, `normal` (default), `high`, or `urgent` |
 | `conflict_strategy` | string | No | `queue` (default) or `reject` when the session is busy |
 | `stream` | boolean | No | Accepted by the model (default `true`); this endpoint still returns the final response |
@@ -385,9 +389,13 @@ Add an instruction to the active turn's next LLM request without starting a new 
 **Request Body**:
 ```json
 {
-  "content": "Use pytest instead of unittest"
+  "content": "Use pytest instead of unittest",
+  "images": [{"data": "<base64-encoded PNG>", "mime_type": "image/png"}]
 }
 ```
+
+`images` is optional and uses the same format as `/prompt`; content may be empty when
+images are supplied.
 
 **Response** `200 OK`:
 ```json
@@ -399,6 +407,31 @@ Add an instruction to the active turn's next LLM request without starting a new 
 
 `accepted` is `false` when no turn is active. Empty content returns `400` with `EMPTY_STEER`;
 an unknown session returns `404` with `SESSION_NOT_FOUND`.
+
+#### Image input
+
+Prompts and steers may carry inline images. They are stored with the message as canonical
+content blocks (`{"type": "image", "data": "<base64>", "mime_type": "image/png"}`) and sent to
+the model as provider-native image parts (OpenAI `image_url` / Responses `input_image` /
+Anthropic base64 image blocks). `mime_type` is optional when sending an image: it is inferred
+from the image bytes, while an explicit value must match them. Images stay in the session
+history, so switching to a vision model later still sends them.
+
+Whether images are actually sent is decided per request from the model's declared capability:
+
+1. an explicit `supports_images` in `[chat.model_config]` (or a provider profile's
+   `model_config`) wins;
+2. otherwise the models.dev database's input modalities (`image` present);
+3. unknown models default to **text-only**.
+
+A text-only target does not receive the image: the request replaces it with
+`(image omitted: model does not support images)` (or `(tool image omitted: ...)` for tool
+results), so the provider never rejects the request with a 400 that would poison later turns.
+
+`read_file` also returns images: reading a PNG/JPEG/GIF/WebP file attaches it to the tool result
+with its path and MIME type (up to 8 MB). For OpenAI-compatible chat completions the image is
+delivered in a user message right after the tool results; Anthropic receives it inside the
+tool result.
 
 #### POST `/sessions/{session_id}/cancel`
 
@@ -715,7 +748,8 @@ interface WSMessage {
     "action": "prompt",
     "session_id": "a1b2c3d4",
     "content": "Help me refactor this code",
-    "priority": "normal"
+    "priority": "normal",
+    "images": [{"data": "<base64-encoded PNG>", "mime_type": "image/png"}]
   }
 }
 ```
@@ -724,7 +758,7 @@ Supported `payload.action` values:
 
 | Action | Payload fields | Response |
 |--------|----------------|----------|
-| `prompt` | `session_id` (required), `content`, `priority` | Streaming `response` frames for the turn |
+| `prompt` | `session_id` (required), `content`, `priority`, `images` (optional) | Streaming `response` frames for the turn |
 | `cancel` | `session_id` (required), `force` (optional) | `response` with payload `{"action": "cancelled", "session_id": ...}` |
 | `subscribe` | `session_id` (required) | `response` with payload `{"action": "subscribed", "session_id": ...}` |
 | `ping` | — | `response` with payload `{"action": "pong"}` |

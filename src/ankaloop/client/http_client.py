@@ -293,6 +293,7 @@ class HTTPClient(BaseClient):
         *,
         stream: bool = True,
         priority: str = "normal",
+        images: list[dict[str, Any]] | None = None,
     ) -> str | AsyncIterator[ResponseChunk]:
         """Send a prompt to a session.
 
@@ -307,15 +308,16 @@ class HTTPClient(BaseClient):
             If stream=True, returns an async iterator of ResponseChunks.
         """
         if stream:
-            return self._stream_prompt(session_id, content, priority)
+            return self._stream_prompt(session_id, content, priority, images)
         else:
-            return await self._non_stream_prompt(session_id, content, priority)
+            return await self._non_stream_prompt(session_id, content, priority, images)
 
     async def _non_stream_prompt(
         self,
         session_id: str,
         content: str,
         priority: str,
+        images: list[dict[str, Any]] | None = None,
     ) -> str:
         """Send a non-streaming prompt.
 
@@ -331,9 +333,16 @@ class HTTPClient(BaseClient):
         url = f"{self.base_url}/sessions/{session_id}/prompt"
 
         try:
+            payload: dict[str, Any] = {
+                "content": content,
+                "priority": priority,
+                "stream": False,
+            }
+            if images:
+                payload["images"] = images
             response = await client.post(
                 url,
-                json={"content": content, "priority": priority, "stream": False},
+                json=payload,
                 timeout=self._prompt_timeout,
             )
 
@@ -368,6 +377,7 @@ class HTTPClient(BaseClient):
         session_id: str,
         content: str,
         priority: str,
+        images: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[ResponseChunk]:
         """Stream a prompt response.
 
@@ -383,10 +393,17 @@ class HTTPClient(BaseClient):
         url = f"{self.base_url}/sessions/{session_id}/prompt/stream"
 
         try:
+            payload: dict[str, Any] = {
+                "content": content,
+                "priority": priority,
+                "stream": True,
+            }
+            if images:
+                payload["images"] = images
             async with client.stream(
                 "POST",
                 url,
-                json={"content": content, "priority": priority, "stream": True},
+                json=payload,
                 timeout=self._stream_timeout,
             ) as response:
                 if response.status_code == 404:
@@ -495,15 +512,23 @@ class HTTPClient(BaseClient):
             json_data={"force": force},
         )
 
-    async def steer(self, session_id: str, content: str) -> bool:
+    async def steer(
+        self,
+        session_id: str,
+        content: str,
+        images: list[dict[str, Any]] | None = None,
+    ) -> bool:
         """Queue an instruction for a session's active turn.
 
         Returns ``False`` when the session has no active turn. Empty input is
         rejected locally with the same contract as ``Agent.steer()``.
         """
-        if not content.strip():
+        if not content.strip() and not images:
             raise ValueError("Steer message must not be empty")
-        response = await self._request("POST", f"/sessions/{session_id}/steer", json_data={"content": content})
+        payload: dict[str, Any] = {"content": content}
+        if images:
+            payload["images"] = images
+        response = await self._request("POST", f"/sessions/{session_id}/steer", json_data=payload)
         return bool(response["accepted"])
 
     # =========================================================================

@@ -361,6 +361,7 @@ class WebSocketClient:
         session_id: str | None = None,
         *,
         priority: str = "normal",
+        images: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[ResponseChunk]:
         """Send a prompt and stream the response.
 
@@ -390,6 +391,7 @@ class WebSocketClient:
                         "session_id": sid,
                         "content": content,
                         "priority": priority,
+                        **({"images": images} if images else {}),
                     },
                 }
             )

@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .runtime import (
     MessagePriority,
@@ -75,6 +75,7 @@ class ApplicationSessionService:
         priority: MessagePriority | str = MessagePriority.NORMAL,
         reject_if_busy: bool = False,
         on_event: TurnEventListener | None = None,
+        images: list[dict[str, Any]] | None = None,
     ) -> TurnHandle:
         """Submit one turn through the agent's single runtime owner."""
         resolved_priority = self._resolve_priority(priority)
@@ -85,6 +86,7 @@ class ApplicationSessionService:
             show_progress=show_progress,
             priority=resolved_priority,
             reject_if_busy=reject_if_busy,
+            images=images,
         )
         metrics = self.metrics_for(agent)
         metrics.status = "busy"
@@ -107,6 +109,7 @@ class ApplicationSessionService:
         priority: MessagePriority | str = MessagePriority.NORMAL,
         reject_if_busy: bool = False,
         on_event: TurnEventListener | None = None,
+        images: list[dict[str, Any]] | None = None,
     ) -> str:
         """Submit and await one turn while preserving cancellation ownership."""
         handle = await self.submit(
@@ -118,6 +121,7 @@ class ApplicationSessionService:
             priority=priority,
             reject_if_busy=reject_if_busy,
             on_event=on_event,
+            images=images,
         )
         try:
             return await handle.wait()

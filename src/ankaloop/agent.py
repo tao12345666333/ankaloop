@@ -32,6 +32,12 @@ from .compaction import (
 )
 from .config import AnkaloopConfig, ChatConfig, ContextConfig, ModelConfig, load_config
 from .constants import CONFIG_DIR
+from .content import (
+    build_user_content,
+    content_has_images,
+    content_images,
+    content_text,
+)
 from .context_builder import ContextBuilder, _repair_tool_call_pairing
 from .hooks import run_post_tool_use_hooks, run_pre_tool_use_hooks, run_user_prompt_hooks
 from .llm import ContextOverflowError, ProviderError, ProviderErrorKind, classify_provider_error
@@ -216,9 +222,9 @@ class Agent:
         self._injected_skill_names: set[str] = set()
         self._pending_memory_review_tasks: set[asyncio.Task[None]] = set()
         self._steer_lock = threading.Lock()
-        self._pending_steers: deque[str] = deque()
+        self._pending_steers: deque[Any] = deque()
         self._steer_turn_id: str | None = None
-        self._inflight_steers: list[str] = []
+        self._inflight_steers: list[Any] = []
         self._lifecycle_lock = asyncio.Lock()
         self._closed = False
         self._close_complete = False
@@ -888,6 +894,7 @@ class Agent:
         show_progress: bool = True,
         priority: MessagePriority = MessagePriority.NORMAL,
         queue_if_busy: bool = True,
+        images: list[dict[str, Any]] | None = None,
     ) -> str:
         """
         Run the agent with the given user input.
@@ -916,6 +923,7 @@ class Agent:
             show_progress=show_progress,
             priority=priority,
             reject_if_busy=not queue_if_busy,
+            images=images,
         )
 
     async def submit(
@@ -927,6 +935,7 @@ class Agent:
         show_progress: bool = True,
         priority: MessagePriority = MessagePriority.NORMAL,
         reject_if_busy: bool = False,
+        images: list[dict[str, Any]] | None = None,
     ) -> TurnHandle:
         """Submit a turn and return a handle that owns its eventual result."""
         return await self.services.session_service.submit(
@@ -937,6 +946,7 @@ class Agent:
             show_progress=show_progress,
             priority=priority,
             reject_if_busy=reject_if_busy,
+            images=images,
         )
 
     async def _submit_turn(
@@ -948,6 +958,7 @@ class Agent:
         show_progress: bool = True,
         priority: MessagePriority = MessagePriority.NORMAL,
         reject_if_busy: bool = False,
+        images: list[dict[str, Any]] | None = None,
     ) -> TurnHandle:
         """Submit directly to the owned runtime for the application session service."""
         async with self._lifecycle_lock:
@@ -957,6 +968,7 @@ class Agent:
                 raise BusyError(f"Session {self.session_id} is busy processing another request")
             return await self._runtime.submit(
                 user_input,
+                images=images,
                 work_dir=work_dir,
                 stream=stream,
                 show_progress=show_progress,
@@ -998,12 +1010,21 @@ class Agent:
             completed = False
             try:
                 self._activate_steering(request.id)
-                response = await self._process_message(
-                    request.prompt,
-                    request.work_dir,
-                    request.stream,
-                    request.show_progress,
-                )
+                if request.images:
+                    response = await self._process_message(
+                        request.prompt,
+                        request.work_dir,
+                        request.stream,
+                        request.show_progress,
+                        images=list(request.images),
+                    )
+                else:
+                    response = await self._process_message(
+                        request.prompt,
+                        request.work_dir,
+                        request.stream,
+                        request.show_progress,
+                    )
                 # Consume the reasoning accumulated during this turn into the
                 # turn result; empty when reasoning folded into the response.
                 reasoning = "".join(self.current_turn_reasoning_parts) or None
@@ -1028,7 +1049,7 @@ class Agent:
     async def _settle_leftover_steers(
         self,
         request: TurnRequest,
-        steers: list[str],
+        steers: list[Any],
         *,
         completed: bool,
     ) -> None:
@@ -1038,37 +1059,43 @@ class Agent:
         never lost. A failed or cancelled turn has no model work to join: the
         instructions are reported as undelivered instead of silently dropped.
         """
+        texts = [content_text(steer) for steer in steers]
         if not completed:
             self._emit_event(
                 "message.steer_undelivered",
-                {"contents": steers, "count": len(steers)},
+                {"contents": texts, "count": len(steers)},
             )
             return
         try:
-            await self._queue_steer_followup(request, steers)
+            await self._queue_steer_followup(request, steers, texts)
         except Exception as exc:
             logger.warning("Steering follow-up turn could not be started: %s", exc)
             self._emit_event(
                 "message.steer_undelivered",
-                {"contents": steers, "count": len(steers), "error": str(exc)},
+                {"contents": texts, "count": len(steers), "error": str(exc)},
             )
 
-    async def _queue_steer_followup(self, request: TurnRequest, steers: list[str]) -> None:
+    async def _queue_steer_followup(self, request: TurnRequest, steers: list[Any], texts: list[str]) -> None:
         """Start a follow-up turn for instructions that arrived too late to fold in."""
         current = self._runtime.active_turn
+        images: list[dict[str, Any]] = []
+        for steer in steers:
+            images.extend(content_images(steer))
+        follow_text = "\n\n".join(text for text in texts if text)
         handle = await self.services.session_service.submit(
             self,
-            "\n\n".join(steers),
+            follow_text,
             work_dir=request.work_dir,
             stream=request.stream,
             show_progress=request.show_progress,
             priority=request.priority,
+            images=images,
         )
         if current is not None and current is not handle:
             handle.inherit_event_callbacks(current)
         self._emit_event(
             "message.steer_followup",
-            {"turn_id": handle.id, "contents": steers, "count": len(steers)},
+            {"turn_id": handle.id, "contents": texts, "count": len(steers)},
         )
 
     def _on_runtime_event(self, event: str, handle: TurnHandle) -> None:
@@ -1084,9 +1111,16 @@ class Agent:
             data["status_code"] = outcome.error.status_code
         self._emit_event(event, data)
 
-    async def _process_message(self, user_input: str, work_dir: Path | None, stream: bool, show_progress: bool) -> str:
+    async def _process_message(
+        self,
+        user_input: str,
+        work_dir: Path | None,
+        stream: bool,
+        show_progress: bool,
+        images: list[dict[str, Any]] | None = None,
+    ) -> str:
         """Compatibility proxy to the transactional turn service."""
-        return await self.turn_service.process_message(user_input, work_dir, stream, show_progress)
+        return await self.turn_service.process_message(user_input, work_dir, stream, show_progress, images=images)
 
     def _settle_tool_operation(
         self,
@@ -1369,28 +1403,29 @@ class Agent:
         """Get the number of queued messages for this session."""
         return self._runtime.queued_count
 
-    def steer(self, message: str) -> bool:
+    def steer(self, message: str, *, images: list[dict[str, Any]] | None = None) -> bool:
         """Queue an instruction for the active turn's next LLM request.
 
         Return ``False`` when no turn is active. The caller's thread and the
         agent event loop exchange messages only under the steering lock.
         """
-        if not message.strip():
+        content = build_user_content(message, images)
+        if not content_text(content).strip() and not content_has_images(content):
             raise ValueError("Steer message must not be empty")
         with self._steer_lock:
             if self._steer_turn_id is None:
                 return False
-            self._pending_steers.append(message)
+            self._pending_steers.append(content)
             return True
 
-    def _drain_steers(self) -> list[dict[str, str]]:
+    def _drain_steers(self) -> list[dict[str, Any]]:
         """Take all currently queued steers for the active tool loop."""
         with self._steer_lock:
-            messages = [{"role": "user", "content": message} for message in self._pending_steers]
+            messages = [{"role": "user", "content": content} for content in self._pending_steers]
             self._pending_steers.clear()
             return messages
 
-    def _requeue_steers(self, messages: list[str]) -> None:
+    def _requeue_steers(self, messages: list[Any]) -> None:
         """Return drained instructions to the front of the queue in order.
 
         Used when the provider request that carried them never produced a
@@ -1402,7 +1437,7 @@ class Agent:
             for message in reversed(messages):
                 self._pending_steers.appendleft(message)
 
-    def _mark_steers_inflight(self, messages: list[str]) -> None:
+    def _mark_steers_inflight(self, messages: list[Any]) -> None:
         """Record instructions carried by the provider request about to be sent."""
         with self._steer_lock:
             self._inflight_steers = list(messages)
@@ -1423,7 +1458,7 @@ class Agent:
         with self._steer_lock:
             self._steer_turn_id = turn_id
 
-    def _deactivate_steering(self, turn_id: str) -> list[str]:
+    def _deactivate_steering(self, turn_id: str) -> list[Any]:
         """Detach the active turn and return instructions it never delivered."""
         with self._steer_lock:
             if self._steer_turn_id == turn_id:
@@ -1550,7 +1585,7 @@ class Agent:
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "Read a text file from the local workspace. Returns the full file content with line numbers. If no ranges specified, reads the entire file. CRITICAL: You MUST provide a path to a specific FILE, not a directory. Use relative paths from current working directory (e.g., 'src/ankaloop/readfile.py', 'README.md'), NOT absolute paths starting with '/'. COMMON FILES: 'src/ankaloop/readfile.py', 'src/ankaloop/rg.py', 'src/ankaloop/cli.py', 'README.md', 'pyproject.toml'. NEVER use just 'src/ankaloop' - it's a directory, not a file. IMPORTANT: When you get the file content, analyze it and provide your response - don't call the tool again unless you need additional different files.",
+                "description": "Read a file from the local workspace. Text files return their contents with line numbers; image files (png, jpeg, gif, webp) are attached to the conversation for the model to see. If no ranges specified, reads the entire file. CRITICAL: You MUST provide a path to a specific FILE, not a directory. Use relative paths from current working directory (e.g., 'src/ankaloop/readfile.py', 'README.md'), NOT absolute paths starting with '/'. COMMON FILES: 'src/ankaloop/readfile.py', 'src/ankaloop/rg.py', 'src/ankaloop/cli.py', 'README.md', 'pyproject.toml'. NEVER use just 'src/ankaloop' - it's a directory, not a file. IMPORTANT: When you get the file content, analyze it and provide your response - don't call the tool again unless you need additional different files.",
                 "parameters": {
                     "type": "object",
                     "properties": {

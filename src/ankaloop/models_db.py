@@ -583,6 +583,53 @@ def get_context_window_from_database(
     return DEFAULT_CONTEXT_WINDOW
 
 
+def lookup_modalities_from_database(
+    model_name: str,
+    provider_id: str | None = None,
+) -> list[str] | None:
+    """Look up a model's declared input modalities from the cached database.
+
+    Returns ``None`` when the cached database does not contain a match, so a
+    missing entry stays distinguishable from a model declared text-only.
+    """
+    db = load_models_cache()
+    if not db:
+        return None
+
+    if provider_id:
+        model = db.get_model(provider_id, model_name)
+        if model and model.modalities_input:
+            return list(model.modalities_input)
+
+    model, _ = db.find_model_by_name(model_name, provider_id=provider_id)
+    if model and model.modalities_input:
+        return list(model.modalities_input)
+
+    return None
+
+
+def resolve_model_supports_images(
+    model_name: str,
+    provider_id: str | None = None,
+    model_config: Any | None = None,
+) -> bool:
+    """Decide whether images may be sent to ``model_name``.
+
+    Precedence mirrors ``resolve_model_context_window``: an explicit
+    ``model_config.supports_images`` override wins, then the models.dev
+    database's declared input modalities. A model the database does not know
+    defaults to text-only, so an image becomes a placeholder instead of a
+    provider 400 that would poison every later request in the session.
+    """
+    explicit = getattr(model_config, "supports_images", None) if model_config is not None else None
+    if explicit is not None:
+        return bool(explicit)
+    modalities = lookup_modalities_from_database(model_name, provider_id=provider_id)
+    if modalities:
+        return "image" in {str(item).strip().lower() for item in modalities}
+    return False
+
+
 def lookup_output_limit_from_database(
     model_name: str,
     provider_id: str | None = None,

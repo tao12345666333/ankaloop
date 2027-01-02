@@ -44,7 +44,7 @@ async def test_process_message_compatibility_entry_delegates(tmp_path):
     agent.turn_service.process_message = AsyncMock(return_value="done")  # type: ignore[method-assign]
 
     assert await agent._process_message("hello", tmp_path, False, False) == "done"
-    agent.turn_service.process_message.assert_awaited_once_with("hello", tmp_path, False, False)
+    agent.turn_service.process_message.assert_awaited_once_with("hello", tmp_path, False, False, images=None)
 
 
 @pytest.mark.asyncio

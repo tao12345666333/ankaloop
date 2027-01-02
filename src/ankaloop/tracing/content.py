@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from ..content import content_images, content_text
+
 REDACTED = "[REDACTED]"
 _SENSITIVE_KEY_FRAGMENTS = (
     "api_key",
@@ -91,11 +93,17 @@ def messages_to_genai(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 }
             )
         if role == "tool":
+            raw_content = message.get("content")
+            result = content_text(raw_content)
+            image_count = len(content_images(raw_content))
+            if image_count:
+                marker = f"[{image_count} image(s) attached]"
+                result = f"{result}\n{marker}" if result else marker
             parts = [
                 {
                     "type": "tool_call_response",
                     "id": message.get("tool_call_id"),
-                    "result": message.get("content"),
+                    "result": result,
                 }
             ]
         output.append({"role": role, "parts": parts})
