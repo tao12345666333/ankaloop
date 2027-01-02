@@ -47,6 +47,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal
 
+from .content import IMAGE_TOKEN_ESTIMATE, is_image_block
+
 if TYPE_CHECKING:
     from .config import ModelConfig
     from .session_state import CanonicalTurn
@@ -575,8 +577,12 @@ def estimate_tokens(messages: list[dict[str, Any]], use_tiktoken: bool = True) -
             total += estimate_string_tokens(content, use_tiktoken=use_tiktoken)
         elif isinstance(content, list):
             for item in content:
-                if isinstance(item, dict) and isinstance(item.get("text"), str):
+                if not isinstance(item, dict):
+                    continue
+                if isinstance(item.get("text"), str):
                     total += estimate_string_tokens(item["text"], use_tiktoken=use_tiktoken)
+                elif is_image_block(item) or item.get("type") in {"image_url", "input_image"}:
+                    total += IMAGE_TOKEN_ESTIMATE
 
         reasoning = msg.get("reasoning_content")
         if isinstance(reasoning, str) and reasoning:
@@ -612,14 +618,25 @@ def estimate_request_tokens(
 
 
 def _extract_message_text(content: Any) -> str:
+    """Text of a message content value; images become a short marker.
+
+    Summaries must never receive raw base64 image data, but they should know
+    an image was attached.
+    """
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        chunks = [
-            item["text"]
-            for item in content
-            if isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"]
-        ]
+        chunks: list[str] = []
+        image_count = 0
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            if isinstance(item.get("text"), str) and item["text"]:
+                chunks.append(item["text"])
+            elif is_image_block(item) or item.get("type") in {"image_url", "input_image"}:
+                image_count += 1
+        if image_count:
+            chunks.append(f"[{image_count} image(s) attached]")
         return "\n".join(chunks)
     return ""
 

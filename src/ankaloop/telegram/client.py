@@ -69,12 +69,14 @@ class TelegramClient(BaseClient):
         *,
         stream: bool = True,
         priority: str = "normal",
+        images: list[dict[str, Any]] | None = None,
     ) -> str | AsyncIterator[ResponseChunk]:
         return await self._embedded.prompt(
             session_id=session_id,
             content=content,
             stream=stream,
             priority=priority,
+            images=images,
         )
 
     async def cancel(self, session_id: str, *, force: bool = False) -> None:

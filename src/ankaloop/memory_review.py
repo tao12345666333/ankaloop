@@ -111,9 +111,12 @@ async def run_memory_review(
     Returns:
         The review result text (or empty string on failure).
     """
+    from .content import strip_images_from_messages
+
+    snapshot = strip_images_from_messages(conversation_snapshot)
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": system_prompt},
-        *conversation_snapshot,
+        *snapshot,
         {"role": "user", "content": MEMORY_REVIEW_PROMPT},
     ]
 

@@ -55,6 +55,9 @@ class ModelConfig:
     # Custom settings (override database values)
     context_window: int | None = None  # Override context window size
     output_limit: int | None = None  # Override output limit
+    # Whether the model accepts image input. None defers to the models.dev
+    # database's declared modalities; unknown models default to text-only.
+    supports_images: bool | None = None
 
     # Whether this is a custom model (not from models.dev database)
     is_custom: bool = False
@@ -468,11 +471,15 @@ def _decode_model_config(raw: Mapping[str, object] | None) -> ModelConfig | None
     model_id = raw.get("model_id")
     context_window = raw.get("context_window")
     output_limit = raw.get("output_limit")
+    supports_images = raw.get("supports_images")
+    if supports_images is not None and not isinstance(supports_images, bool):
+        raise ValueError("model_config.supports_images must be a boolean")
     return ModelConfig(
         provider_id=str(provider_id) if provider_id else None,
         model_id=str(model_id) if model_id else None,
         context_window=int(str(context_window)) if context_window else None,
         output_limit=int(str(output_limit)) if output_limit else None,
+        supports_images=supports_images,
         is_custom=bool(raw.get("is_custom", False)),
     )
 
@@ -936,6 +943,8 @@ def _encode_model_config(m: ModelConfig | None) -> dict | None:
         out["context_window"] = m.context_window
     if m.output_limit is not None:
         out["output_limit"] = m.output_limit
+    if m.supports_images is not None:
+        out["supports_images"] = m.supports_images
     if m.is_custom:
         out["is_custom"] = True
     return out if out else None

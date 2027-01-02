@@ -42,20 +42,38 @@ async def _safe_emit(coro: Coroutine[Any, Any, None]) -> None:
         await coro
 
 
+def _request_images(request: PromptRequest | SteerRequest) -> list[dict[str, Any]]:
+    """Validate the request's inline images, returning canonical blocks."""
+    from ...content import ImageInputError, normalize_images
+
+    try:
+        return normalize_images([image.model_dump() for image in request.images])
+    except ImageInputError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": str(exc), "code": "INVALID_IMAGE"},
+        ) from None
+
+
 async def _enqueue_agent_prompt(
     session_manager: Any,
     session: Any,
     content: str,
     request: PromptRequest,
+    images: list[dict[str, Any]] | None = None,
 ):
     """Submit a queued prompt and return its owned turn handle and position."""
     position = session.agent.queued_count() + 1
+    kwargs: dict[str, Any] = {}
+    if images:
+        kwargs["images"] = images
     handle = await session_manager.submit_prompt(
         session_id=session.id,
         content=content,
         work_dir=Path(session.cwd),
         stream=request.stream,
         priority=request.priority.value,
+        **kwargs,
     )
     return handle, position
 
@@ -139,6 +157,7 @@ async def send_prompt(session_id: str, request: PromptRequest) -> PromptResponse
     - `reject`: Reject the prompt with an error
     """
     session_manager = get_session_manager()
+    images = _request_images(request)
 
     try:
         session = await session_manager.get_session(session_id)
@@ -204,6 +223,7 @@ async def send_prompt(session_id: str, request: PromptRequest) -> PromptResponse
                 session,
                 routed.content,
                 request,
+                images,
             )
 
             # Notify about queuing
@@ -230,11 +250,13 @@ async def send_prompt(session_id: str, request: PromptRequest) -> PromptResponse
             )
         )
 
+        submit_kwargs: dict[str, Any] = {"images": images} if images else {}
         handle = await session_manager.submit_prompt(
             session_id=session_id,
             content=routed.content,
             stream=False,
             priority=request.priority.value,
+            **submit_kwargs,
         )
         response_text = await handle.wait()
         outcome = handle.outcome
@@ -267,6 +289,7 @@ async def send_prompt_stream(session_id: str, request: PromptRequest) -> Streami
     - `reject`: Reject the prompt with an error
     """
     session_manager = get_session_manager()
+    images = _request_images(request)
 
     try:
         session = await session_manager.get_session(session_id)
@@ -321,11 +344,13 @@ async def send_prompt_stream(session_id: str, request: PromptRequest) -> Streami
         message_id = f"msg-{uuid.uuid4().hex[:12]}"
         try:
             if routed.action == "prompt":
+                submit_kwargs: dict[str, Any] = {"images": images} if images else {}
                 handle = await session_manager.submit_prompt(
                     session_id=session_id,
                     content=routed.content,
                     stream=True,
                     priority=request.priority.value,
+                    **submit_kwargs,
                 )
                 message_id = handle.id
                 keepalive = get_server_config().stream_keepalive_seconds
@@ -377,7 +402,8 @@ async def send_prompt_stream(session_id: str, request: PromptRequest) -> Streami
 @router.post("/{session_id}/steer")
 async def steer_session(session_id: str, request: SteerRequest) -> dict:
     """Queue an instruction for the active turn's next LLM request."""
-    if not request.content.strip():
+    images = _request_images(request)
+    if not request.content.strip() and not images:
         raise HTTPException(
             status_code=400,
             detail={"error": "Steer message must not be empty", "code": "EMPTY_STEER"},
@@ -389,7 +415,8 @@ async def steer_session(session_id: str, request: SteerRequest) -> dict:
             status_code=404,
             detail={"error": f"Session not found: {session_id}", "code": "SESSION_NOT_FOUND"},
         ) from None
-    return {"session_id": session_id, "accepted": session.agent.steer(request.content)}
+    accepted = session.agent.steer(request.content, images=images) if images else session.agent.steer(request.content)
+    return {"session_id": session_id, "accepted": accepted}
 
 
 @router.post("/{session_id}/cancel")

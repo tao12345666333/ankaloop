@@ -369,9 +369,22 @@ class SessionManager:
         priority: str = "normal",
         *,
         reject_if_busy: bool = False,
+        images: list[dict[str, Any]] | None = None,
     ):
         """Submit a prompt through the session's sole runtime owner."""
         session = await self.get_session(session_id)
+        if images:
+            return await self.session_service.submit(
+                session.agent,
+                content,
+                work_dir=work_dir or Path(session.cwd),
+                stream=stream,
+                show_progress=False,
+                priority=priority,
+                reject_if_busy=reject_if_busy,
+                on_event=lambda event: self._on_turn_event(session, event),
+                images=images,
+            )
         return await self.session_service.submit(
             session.agent,
             content,
@@ -420,6 +433,7 @@ class SessionManager:
         work_dir: Path | None = None,
         stream: bool = True,
         priority: str = "normal",
+        images: list[dict[str, Any]] | None = None,
     ):
         """Send a prompt to a session.
 
@@ -436,13 +450,23 @@ class SessionManager:
         Raises:
             SessionNotFoundError: If session is not found.
         """
-        handle = await self.submit_prompt(
-            session_id,
-            content,
-            work_dir=work_dir,
-            stream=stream,
-            priority=priority,
-        )
+        if images:
+            handle = await self.submit_prompt(
+                session_id,
+                content,
+                work_dir=work_dir,
+                stream=stream,
+                priority=priority,
+                images=images,
+            )
+        else:
+            handle = await self.submit_prompt(
+                session_id,
+                content,
+                work_dir=work_dir,
+                stream=stream,
+                priority=priority,
+            )
         try:
             yield await handle.wait()
         except Exception as e:

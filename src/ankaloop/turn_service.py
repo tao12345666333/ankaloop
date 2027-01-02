@@ -14,6 +14,7 @@ from rich.text import Text
 
 from .compaction import select_turns_to_compact
 from .config import AnkaloopConfig, ChatConfig
+from .content import build_user_content, prepend_text
 from .llm import ContextOverflowError, ProviderError
 from .session_state import CompactionCheckpoint, SessionState
 from .tool_execution import ToolCallProtocolError
@@ -36,7 +37,14 @@ class TurnService:
     def __init__(self, agent: Agent) -> None:
         self._agent = agent
 
-    async def process_message(self, user_input: str, work_dir: Path | None, stream: bool, show_progress: bool) -> str:
+    async def process_message(
+        self,
+        user_input: str,
+        work_dir: Path | None,
+        stream: bool,
+        show_progress: bool,
+        images: list[dict[str, Any]] | None = None,
+    ) -> str:
         """Process a single message under a cancellation deadline.
 
         The deadline is a backstop for hangs that per-request LLM timeouts
@@ -51,7 +59,7 @@ class TurnService:
             timeout = asyncio.timeout(deadline)
             try:
                 async with timeout:
-                    return await self._process_message_inner(user_input, work_dir, stream, show_progress)
+                    return await self._process_message_inner(user_input, work_dir, stream, show_progress, images=images)
             except TimeoutError:
                 if not timeout.expired():
                     raise
@@ -62,7 +70,7 @@ class TurnService:
                 raise TurnDeadlineExceededError(
                     f"Turn reached the {deadline:.0f}s cancellation deadline and was cancelled."
                 ) from None
-        return await self._process_message_inner(user_input, work_dir, stream, show_progress)
+        return await self._process_message_inner(user_input, work_dir, stream, show_progress, images=images)
 
     def _turn_deadline_seconds(self) -> float:
         try:
@@ -110,7 +118,12 @@ class TurnService:
             logger.debug("Gateway metadata discovery failed: %s", exc)
 
     async def _process_message_inner(
-        self, user_input: str, work_dir: Path | None, stream: bool, show_progress: bool
+        self,
+        user_input: str,
+        work_dir: Path | None,
+        stream: bool,
+        show_progress: bool,
+        images: list[dict[str, Any]] | None = None,
     ) -> str:
         """
         Process a single message (internal implementation).
@@ -160,7 +173,8 @@ class TurnService:
         except Exception as exc:
             logger.warning("Tool journal turn_started write failed: %s", exc)
 
-        turn_messages: list[dict[str, Any]] = [{"role": "user", "content": user_input}]
+        user_content = build_user_content(user_input, images)
+        turn_messages: list[dict[str, Any]] = [{"role": "user", "content": user_content}]
 
         try:
             with self._agent._create_progress_context(show_progress) as status:
@@ -225,8 +239,7 @@ class TurnService:
                     assembled: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}, *hist]
                     if skill_addendum and len(assembled) > 1 and assembled[-1].get("role") == "user":
                         last_user = dict(assembled[-1])
-                        content = str(last_user.get("content") or "")
-                        last_user["content"] = f"{skill_addendum}\n\n{content}" if content else skill_addendum
+                        last_user["content"] = prepend_text(last_user.get("content") or "", skill_addendum)
                         assembled[-1] = last_user
                     return assembled
 
@@ -329,7 +342,12 @@ class TurnService:
                     # Best-effort projections for normal persistent conversations.
                     try:
                         memory_mgr = self._agent._memory_manager(self._agent._resolve_memory_project_root(work_dir))
-                        summary = self._agent._format_conversation_history_entry(user_input, result)
+                        history_user = user_input
+                        image_count = len(images or [])
+                        if image_count:
+                            marker = f"[{image_count} image(s) attached]"
+                            history_user = f"{user_input}\n{marker}" if user_input else marker
+                        summary = self._agent._format_conversation_history_entry(history_user, result)
                         memory_mgr.append_history(
                             content=summary,
                             session_id=self._agent.session_id,
@@ -342,7 +360,7 @@ class TurnService:
                     try:
                         self._agent.services.transcript_store.append_turn(
                             session_id=self._agent.session_id,
-                            user=user_input,
+                            user=history_user,
                             assistant=result,
                             source=str(self._agent.execution_context.get("source", "agent")),
                             chat_id=self._agent.execution_context.get("telegram_chat_id"),

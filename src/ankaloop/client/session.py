@@ -95,6 +95,7 @@ class ClientSession:
         *,
         stream: bool = True,
         priority: str = "normal",
+        images: list[dict[str, Any]] | None = None,
     ) -> str | AsyncIterator[ResponseChunk]:
         """Send a prompt to this session.
 
@@ -121,6 +122,7 @@ class ClientSession:
             content,
             stream=stream,
             priority=priority,
+            images=images,
         )
 
     async def prompt_full(
@@ -128,6 +130,7 @@ class ClientSession:
         content: str,
         *,
         priority: str = "normal",
+        images: list[dict[str, Any]] | None = None,
     ) -> str:
         """Send a prompt and get the full response.
 
@@ -145,6 +148,7 @@ class ClientSession:
             content,
             stream=False,
             priority=priority,
+            images=images,
         )
         # Ensure we return a string
         if isinstance(result, str):
@@ -160,6 +164,7 @@ class ClientSession:
         content: str,
         *,
         priority: str = "normal",
+        images: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[ResponseChunk]:
         """Send a prompt and stream the response.
 
@@ -177,6 +182,7 @@ class ClientSession:
             content,
             stream=True,
             priority=priority,
+            images=images,
         )
         # Result should be an async iterator
         if isinstance(result, str):

@@ -375,6 +375,20 @@ async def handle_prompt(websocket: WebSocket, msg_id: str, payload: dict[str, An
     """
     session_id = payload.get("session_id")
     content = payload.get("content", "")
+    from ..content import ImageInputError, normalize_images
+
+    try:
+        images = normalize_images(payload.get("images"))
+    except ImageInputError as exc:
+        await connection_manager.send(
+            websocket,
+            {
+                "type": "error",
+                "id": msg_id,
+                "payload": {"error": str(exc), "code": "INVALID_IMAGE"},
+            },
+        )
+        return
 
     if not session_id:
         await connection_manager.send(
@@ -394,12 +408,21 @@ async def handle_prompt(websocket: WebSocket, msg_id: str, payload: dict[str, An
 
         # Stream response or command side effects
         if routed.action == "prompt":
-            handle = await session_manager.submit_prompt(
-                session_id=session_id,
-                content=routed.content,
-                stream=True,
-                priority=payload.get("priority", "normal"),
-            )
+            if images:
+                handle = await session_manager.submit_prompt(
+                    session_id=session_id,
+                    content=routed.content,
+                    stream=True,
+                    priority=payload.get("priority", "normal"),
+                    images=images,
+                )
+            else:
+                handle = await session_manager.submit_prompt(
+                    session_id=session_id,
+                    content=routed.content,
+                    stream=True,
+                    priority=payload.get("priority", "normal"),
+                )
             keepalive = get_server_config().stream_keepalive_seconds
             async for frame in turn_frames(handle, session_id, keepalive_interval=keepalive):
                 await connection_manager.send(

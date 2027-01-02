@@ -21,6 +21,7 @@ from .compaction import (
     resolve_model_context_window,
 )
 from .config import AnkaloopConfig
+from .content import content_text
 from .hooks import HookDecision
 from .llm import ContextOverflowError, ProviderError, is_silent_context_overflow
 from .tool_execution import (
@@ -413,11 +414,11 @@ class ToolLoop:
             # While a truncated answer is being continued, the buffered chunks
             # were generated before any steer that arrived during them: keep
             # the instruction queued so canonical history stays in order.
-            steered_this_step: list[str] = []
+            steered_this_step: list[Any] = []
             if not partial_answer_parts:
                 for steer_message in self._agent._drain_steers():
                     append_canonical(steer_message)
-                    steered_this_step.append(str(steer_message["content"]))
+                    steered_this_step.append(steer_message["content"])
                 self._agent._mark_steers_inflight(steered_this_step)
 
             # Keep history strictly append-only during normal tool steps so
@@ -444,7 +445,7 @@ class ToolLoop:
                 for msg in request_messages:
                     if msg.get("role") == "assistant" and not str(msg.get("reasoning_content") or "").strip():
                         patched = dict(msg)
-                        content_str = str(msg.get("content") or "")
+                        content_str = content_text(msg.get("content"))
                         patched["reasoning_content"] = (
                             "[Compacted summary of earlier conversation turns.]"
                             if content_str.startswith("[Previous ")
@@ -531,7 +532,7 @@ class ToolLoop:
             # The provider answered this request: its steered instructions
             # reached the model and belong to the turn.
             for content in steered_this_step:
-                self._agent._emit_event("message.steered", {"content": content})
+                self._agent._emit_event("message.steered", {"content": content_text(content)})
             self._agent._clear_inflight_steers()
 
             # Detect silent context overflow (provider returned HTTP 200 with
@@ -639,10 +640,10 @@ class ToolLoop:
                     # Instructions queued during this step join the forced final
                     # request: this branch ends the turn, so a steer left in the
                     # queue would never meet another LLM request.
-                    forced_steers: list[str] = []
+                    forced_steers: list[Any] = []
                     for steer_message in self._agent._drain_steers():
                         append_canonical(steer_message)
-                        forced_steers.append(str(steer_message["content"]))
+                        forced_steers.append(steer_message["content"])
                     self._agent._mark_steers_inflight(forced_steers)
                     # Get a final response from the LLM with the current messages
                     try:
@@ -654,7 +655,7 @@ class ToolLoop:
                             prompt_cache_key=self._agent.session_id,
                         )
                         for content in forced_steers:
-                            self._agent._emit_event("message.steered", {"content": content})
+                            self._agent._emit_event("message.steered", {"content": content_text(content)})
                         self._agent._clear_inflight_steers()
                         _record_usage(final_resp, estimated_input_tokens, context_window)
                         _record_step_reasoning(final_resp)
@@ -852,6 +853,7 @@ class ToolLoop:
                                     capability=capability,
                                 )
                                 tool_result_text = tool_result.model_text()
+                                tool_result_images = list(getattr(tool_result, "images", None) or [])
                                 if tool_result.success:
                                     tool_response_data = {
                                         "success": True,
@@ -910,12 +912,18 @@ class ToolLoop:
                                 if len(tool_result_text) > MAX_TOOL_RESULT_LEN:
                                     truncated_result = tool_result_text[:MAX_TOOL_RESULT_LEN] + "\n... [truncated]"
 
+                                tool_content: Any = truncated_result
+                                if tool_result_images:
+                                    tool_content = [
+                                        {"type": "text", "text": truncated_result},
+                                        *tool_result_images,
+                                    ]
                                 append_canonical(
                                     {
                                         "role": "tool",
                                         "tool_call_id": tool_id,
                                         "name": tool_name,
-                                        "content": truncated_result,
+                                        "content": tool_content,
                                     }
                                 )
                                 # T2 boundary: the result is now part of the

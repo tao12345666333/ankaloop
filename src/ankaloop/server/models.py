@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 
 # ============================================================================
 # Enums
@@ -86,10 +86,26 @@ class CreateSessionRequest(BaseModel):
     session_id: str | None = Field(None, description="Optional requested session ID")
 
 
+class ImageInput(BaseModel):
+    """One inline image attached to a prompt or steer message."""
+
+    type: Literal["image"] = "image"
+    data: str = Field(..., description="Base64-encoded image data")
+    mime_type: str = Field(
+        "image/png",
+        validation_alias=AliasChoices("mime_type", "mimeType"),
+        description="Image media type (for example image/png)",
+    )
+
+
 class PromptRequest(BaseModel):
     """Request to send a prompt."""
 
     content: str = Field(..., description="The prompt content")
+    images: list[ImageInput] = Field(
+        default_factory=list,
+        description="Optional inline images attached to the prompt (base64 data)",
+    )
     channel: str | None = Field(None, description="Origin channel, for example cli or telegram")
     metadata: dict[str, Any] = Field(default_factory=dict, description="Optional channel metadata")
     priority: MessagePriority = Field(default=MessagePriority.NORMAL, description="Message priority")
@@ -110,6 +126,10 @@ class SteerRequest(BaseModel):
     """Request to steer the active turn without starting another one."""
 
     content: str = Field(..., description="Instruction for the active turn")
+    images: list[ImageInput] = Field(
+        default_factory=list,
+        description="Optional inline images attached to the steer message",
+    )
 
 
 # ============================================================================
@@ -284,6 +304,7 @@ class WSPromptPayload(BaseModel):
     content: str
     session_id: str
     priority: MessagePriority = MessagePriority.NORMAL
+    images: list[ImageInput] = Field(default_factory=list)
 
 
 class WSCancelPayload(BaseModel):

@@ -188,6 +188,7 @@ class BaseClient(ABC):
         *,
         stream: bool = True,
         priority: str = "normal",
+        images: list[dict[str, Any]] | None = None,
     ) -> str | AsyncIterator[ResponseChunk]:
         """Send a prompt to a session.
 

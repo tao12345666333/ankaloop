@@ -24,6 +24,15 @@ from .compaction import (
     resolve_model_output_limit,
 )
 from .config import ChatConfig, ModelConfig
+from .content import (
+    anthropic_tool_content,
+    content_images,
+    content_text,
+    downgrade_images_for_model,
+    image_data_url,
+    is_image_block,
+    openai_content_parts,
+)
 from .user_agent import default_headers
 
 logger = logging.getLogger(__name__)
@@ -692,6 +701,151 @@ def _warn_unknown_output_limit(model: str, provider_id: str | None = None) -> No
         )
 
 
+def _prepare_chat_completion_messages(
+    messages: list[Message],
+    *,
+    supports_images: bool,
+    anthropic_tools: bool = False,
+) -> list[Message]:
+    """Convert canonical content blocks for OpenAI-style chat completions.
+
+    * user content lists become OpenAI content parts (text + ``image_url``);
+      any-llm's Anthropic provider converts those to Anthropic image blocks;
+    * tool results stay text-only for most providers, and their images follow
+      in one user message after the consecutive tool results (pi's
+      ``openai-completions`` pattern, since OpenAI rejects images inside a
+      tool message). Anthropic accepts images inside ``tool_result`` content,
+      so for that provider they stay in the tool message in Anthropic shape;
+    * images are downgraded to placeholders first when the model does not
+      declare image input.
+    """
+    prepared = downgrade_images_for_model(messages, supports_images)
+    out: list[Message] = []
+    pending_images: list[dict[str, Any]] = []
+
+    def flush_tool_images() -> None:
+        nonlocal pending_images
+        if pending_images:
+            out.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Attached image(s) from tool result:"},
+                        *pending_images,
+                    ],
+                }
+            )
+        pending_images = []
+
+    for message in prepared:
+        role = message.get("role")
+        content = message.get("content")
+        if role == "tool" and isinstance(content, list):
+            if anthropic_tools:
+                copied = dict(message)
+                copied["content"] = anthropic_tool_content(content)
+                out.append(copied)
+                continue
+            images = content_images(content)
+            text = content_text(content) or ("(see attached image)" if images else "(no tool output)")
+            tool_message = {key: value for key, value in message.items() if key != "content"}
+            tool_message["content"] = text
+            out.append(tool_message)
+            pending_images.extend(
+                {"type": "image_url", "image_url": {"url": image_data_url(block)}} for block in images
+            )
+            continue
+        if pending_images:
+            flush_tool_images()
+        if role == "user" and isinstance(content, list):
+            converted = openai_content_parts(content)
+            if isinstance(converted, list) and not converted:
+                continue
+            copied = dict(message)
+            copied["content"] = converted
+            out.append(copied)
+            continue
+        out.append(message)
+    flush_tool_images()
+    return out
+
+
+def _responses_input_items(
+    messages: list[Message],
+    *,
+    supports_images: bool,
+) -> list[Message]:
+    """Convert canonical messages into OpenAI Responses API input items."""
+    prepared = downgrade_images_for_model(messages, supports_images)
+    converted: list[Message] = []
+    pending_images: list[dict[str, Any]] = []
+
+    def flush_tool_images() -> None:
+        nonlocal pending_images
+        if pending_images:
+            converted.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Attached image(s) from tool result:"},
+                        *pending_images,
+                    ],
+                }
+            )
+        pending_images = []
+
+    for message in prepared:
+        role = message.get("role")
+        content = message.get("content")
+        if role == "tool":
+            images = content_images(content) if isinstance(content, list) else []
+            text = content_text(content) or ("(see attached image)" if images else "(no tool output)")
+            converted.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": message.get("tool_call_id"),
+                    "output": text,
+                }
+            )
+            pending_images.extend({"type": "input_image", "image_url": image_data_url(block)} for block in images)
+            continue
+        if pending_images:
+            flush_tool_images()
+        if role == "assistant" and message.get("tool_calls"):
+            if message.get("content"):
+                converted.append({"role": "assistant", "content": content_text(message["content"])})
+            for tool_call in message["tool_calls"]:
+                function = tool_call.get("function", {})
+                converted.append(
+                    {
+                        "type": "function_call",
+                        "call_id": tool_call.get("id"),
+                        "name": function.get("name"),
+                        "arguments": function.get("arguments", "{}"),
+                    }
+                )
+            continue
+        if role == "user" and isinstance(content, list):
+            items: list[dict[str, Any]] = []
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "text" and block.get("text"):
+                    items.append({"type": "input_text", "text": block["text"]})
+                elif is_image_block(block):
+                    items.append({"type": "input_image", "image_url": image_data_url(block)})
+            converted.append({"role": "user", "content": items})
+            continue
+        converted.append(
+            {
+                "role": role,
+                "content": content if isinstance(content, str) else content_text(content),
+            }
+        )
+    flush_tool_images()
+    return converted
+
+
 class BaseLLMClient(ABC):
     """Base class for LLM clients."""
 
@@ -768,6 +922,21 @@ class BaseLLMClient(ABC):
             limit_cache[model] = limits
             self._request_limit_cache = limit_cache
         return limits
+
+    def _supports_images(self, model: str) -> bool:
+        """Whether the active model may receive image content blocks."""
+        model_config = getattr(self, "_model_config", None)
+        configured_model = getattr(self, "model", None)
+        model_config_id = getattr(model_config, "model_id", None)
+        if (model_config_id and model_config_id != model) or (model != configured_model and model_config_id != model):
+            model_config = None
+        from .models_db import resolve_model_supports_images
+
+        return resolve_model_supports_images(
+            model,
+            provider_id=getattr(self, "_provider_id", None),
+            model_config=model_config,
+        )
 
     def _clamp_auto_output_limit(
         self,
@@ -1102,6 +1271,11 @@ class AnyLLMClient(BaseLLMClient):
         model = kwargs.pop("model", self.model)
         cache_retention = kwargs.pop("cache_retention", None)
         prompt_cache_key = kwargs.pop("prompt_cache_key", None)
+        messages = _prepare_chat_completion_messages(
+            messages,
+            supports_images=self._supports_images(model),
+            anthropic_tools=getattr(self, "provider", None) == "anthropic",
+        )
         output_limits = (
             kwargs.get("max_tokens"),
             kwargs.get("max_completion_tokens"),
@@ -1301,6 +1475,11 @@ class AnyLLMClient(BaseLLMClient):
         model = kwargs.pop("model", self.model)
         cache_retention = kwargs.pop("cache_retention", None)
         prompt_cache_key = kwargs.pop("prompt_cache_key", None)
+        messages = _prepare_chat_completion_messages(
+            messages,
+            supports_images=self._supports_images(model),
+            anthropic_tools=getattr(self, "provider", None) == "anthropic",
+        )
         output_limits = (
             kwargs.get("max_tokens"),
             kwargs.get("max_completion_tokens"),
@@ -1605,7 +1784,7 @@ class OpenAIResponsesClient(BaseLLMClient):
         )
         params: dict[str, Any] = {
             "model": model,
-            "input_data": cast(Any, self._convert_messages(messages)),
+            "input_data": cast(Any, _responses_input_items(messages, supports_images=self._supports_images(model))),
             "tools": resp_tools,
             "allow_running_loop": True,
             **kwargs,
@@ -1687,7 +1866,7 @@ class OpenAIResponsesClient(BaseLLMClient):
         )
         params: dict[str, Any] = {
             "model": model,
-            "input_data": cast(Any, self._convert_messages(messages)),
+            "input_data": cast(Any, _responses_input_items(messages, supports_images=self._supports_images(model))),
             "tools": response_tools,
             **kwargs,
         }
@@ -1723,39 +1902,9 @@ class OpenAIResponsesClient(BaseLLMClient):
         return self._parse_response(completed_response)
 
     @staticmethod
-    def _convert_messages(messages: list[Message]) -> list[Message]:
-        """Convert AnkaLoop Chat Completions history to Responses input items."""
-        converted: list[Message] = []
-        for message in messages:
-            role = message.get("role")
-            if role == "tool":
-                converted.append(
-                    {
-                        "type": "function_call_output",
-                        "call_id": message.get("tool_call_id"),
-                        "output": message.get("content", ""),
-                    }
-                )
-                continue
-
-            message_tool_calls = message.get("tool_calls")
-            if role == "assistant" and message_tool_calls:
-                if message.get("content"):
-                    converted.append({"role": "assistant", "content": message["content"]})
-                for tool_call in message_tool_calls:
-                    function = tool_call.get("function", {})
-                    converted.append(
-                        {
-                            "type": "function_call",
-                            "call_id": tool_call.get("id"),
-                            "name": function.get("name"),
-                            "arguments": function.get("arguments", "{}"),
-                        }
-                    )
-                continue
-
-            converted.append({"role": role, "content": message.get("content", "")})
-        return converted
+    def _convert_messages(messages: list[Message], *, supports_images: bool = False) -> list[Message]:
+        """Convert AnkaLoop chat history to Responses input items."""
+        return _responses_input_items(messages, supports_images=supports_images)
 
     @staticmethod
     def _parse_response(resp: Any) -> LLMResponse:
